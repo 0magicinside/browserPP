@@ -37,6 +37,7 @@ async function runProtoSuite() {
     "clang",
     [
       "--target=wasm32",
+      "-mcpu=mvp",
       "-O2",
       "-std=gnu11",
       "-nostdlib",

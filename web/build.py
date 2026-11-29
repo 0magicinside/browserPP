@@ -18,6 +18,7 @@ os.makedirs(OBJ_BF_DIR, exist_ok=True)
 
 COMMON_CFLAGS = [
     "--target=wasm32",
+    "-mcpu=mvp",
     "-O2",
     "-std=gnu11",
     "-nostdlib",
