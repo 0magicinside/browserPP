@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "defines.h"
+#include "protopirate_app_i.h"
 #include "helpers/protopirate_models.h"
 #include "helpers/raw_file_reader.h"
 #include "protocols/bruteforce_types.h"
@@ -566,4 +567,238 @@ int ts_test_ram_keystore_and_custom_preset(void) {
     subghz_environment_free(env);
     return 0;
 }
+
+extern ProtoPirateApp* protopirate_app_alloc(void);
+
+bool pp_host_bf_start_psa(BruteForceState* state) {
+    (void)state;
+    return false;
+}
+bool pp_host_bf_start_hitag2(Hitag2BfState* state) {
+    (void)state;
+    return false;
+}
+void pp_host_bf_cancel(void) {
+}
+
+static bool ts_verify_emulate_header_pixels(const char* expected_proto_name) {
+    pp_gui_render();
+    Canvas* live_canvas = pp_gui_get_canvas(NULL);
+    if(!live_canvas) return false;
+    const uint8_t* live_fb = pp_canvas_get_buffer(live_canvas);
+
+    Canvas* ref = pp_canvas_create();
+    if(!ref) return false;
+    canvas_clear(ref);
+    canvas_draw_box(ref, 0, 0, 128, 11);
+    canvas_invert_color(ref);
+    canvas_set_font(ref, FontSecondary);
+    canvas_draw_str_aligned(ref, 64, 2, AlignCenter, AlignTop, expected_proto_name);
+    canvas_invert_color(ref);
+
+    const uint8_t* ref_fb = pp_canvas_get_buffer(ref);
+    bool match = (memcmp(live_fb, ref_fb, CANVAS_WIDTH * 11U) == 0);
+    pp_canvas_destroy(ref);
+    return match;
+}
+
+static int ts_run_emulate_protocol_case(
+    ProtoPirateApp* app,
+    const char* vfs_path,
+    const char* sub_content,
+    const char* expected_header_name,
+    uint32_t* now_ms,
+    char* err_buf,
+    size_t err_cap) {
+    if(!pp_vfs_write_whole_file(vfs_path, (const uint8_t*)sub_content, strlen(sub_content))) {
+        snprintf(err_buf, err_cap, "failed to write fixture %s", vfs_path);
+        return -10;
+    }
+
+    if(app->loaded_file_path) {
+        free(app->loaded_file_path);
+        app->loaded_file_path = NULL;
+    }
+    app->loaded_file_path = strdup(vfs_path);
+    if(!app->loaded_file_path) {
+        snprintf(err_buf, err_cap, "strdup loaded_file_path failed");
+        return -11;
+    }
+
+    int hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "heap corrupt before emulate enter (%d)", hc);
+        return -12;
+    }
+
+    const uint32_t tx_gen_before = pp_vrf_get_tx_generation();
+    scene_manager_next_scene(app->scene_manager, ProtoPirateSceneEmulate);
+
+    hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "HEAP OVERFLOW detected after emulate enter (heap_check=%d)", hc);
+        return -13;
+    }
+
+    if(!ts_verify_emulate_header_pixels(expected_header_name)) {
+        snprintf(
+            err_buf,
+            err_cap,
+            "emulate LCD header did not match expected protocol '%s'",
+            expected_header_name);
+        return -16;
+    }
+
+    /* Trigger TX attempt via InputKeyOk Press/Release -> ProtoPirateCustomEventEmulateTransmit */
+    InputEvent ev_press = {.sequence = 1, .sequence_int = 1, .key = InputKeyOk, .type = InputTypePress};
+    pp_view_dispatcher_push_input(app->view_dispatcher, &ev_press);
+    *now_ms += 20U;
+    pp_view_dispatcher_process_tick(app->view_dispatcher, *now_ms);
+    InputEvent ev_rel = {.sequence = 2, .sequence_int = 2, .key = InputKeyOk, .type = InputTypeRelease};
+    pp_view_dispatcher_push_input(app->view_dispatcher, &ev_rel);
+    *now_ms += 20U;
+    pp_view_dispatcher_process_tick(app->view_dispatcher, *now_ms);
+
+    hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "HEAP OVERFLOW detected after emulate TX attempt (heap_check=%d)", hc);
+        return -14;
+    }
+
+    if(app->txrx->txrx_state != ProtoPirateTxRxStateIDLE) {
+        snprintf(err_buf, err_cap, "unexpected TX state %d for invalid protocol", (int)app->txrx->txrx_state);
+        return -15;
+    }
+
+    if(pp_vrf_get_tx_generation() != tx_gen_before) {
+        snprintf(err_buf, err_cap, "TX unexpectedly triggered for invalid protocol '%s'", expected_header_name);
+        return -18;
+    }
+
+    scene_manager_previous_scene(app->scene_manager);
+    *now_ms += 20U;
+    pp_view_dispatcher_process_tick(app->view_dispatcher, *now_ms);
+
+    hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "heap corrupt after emulate exit (heap_check=%d)", hc);
+        return -17;
+    }
+    return 0;
+}
+
+__attribute__((export_name("ts_test_emulate_protocol_name_bounds")))
+int ts_test_emulate_protocol_name_bounds(char* err_buf, size_t err_cap) {
+    pp_vfs_init();
+    if(err_buf && err_cap > 0U) err_buf[0] = '\0';
+
+    int hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "heap corrupt before app alloc (%d)", hc);
+        return -1;
+    }
+
+    ProtoPirateApp* app = protopirate_app_alloc();
+    if(!app) {
+        snprintf(err_buf, err_cap, "protopirate_app_alloc failed");
+        return -2;
+    }
+    app->emulate_feature_enabled = true;
+    scene_manager_next_scene(app->scene_manager, ProtoPirateSceneStart);
+    uint32_t now_ms = 1000U;
+    pp_view_dispatcher_process_tick(app->view_dispatcher, now_ms);
+
+    /* Case 1: 200-char Protocol: value (far exceeds PROTOPIRATE_PROTOCOL_NAME_MAX == 15) */
+    char long_proto[201];
+    const char* prefix = "OverlongProto_"; /* 14 chars == PROTOPIRATE_PROTOCOL_NAME_MAX - 1 */
+    memcpy(long_proto, prefix, 14U);
+    memset(long_proto + 14U, 'A', 186U);
+    long_proto[200] = '\0';
+
+    char sub_overlong[512];
+    snprintf(
+        sub_overlong,
+        sizeof(sub_overlong),
+        "Filetype: Flipper SubGhz Key File\n"
+        "Version: 1\n"
+        "Frequency: 433920000\n"
+        "Preset: FuriHalSubGhzPresetOok650Async\n"
+        "Protocol: %s\n"
+        "Bit: 64\n"
+        "Key: 41 12 34 56 00 05 00 00\n"
+        "Serial: 1193046\n"
+        "Btn: 1\n"
+        "Cnt: 5\n",
+        long_proto);
+
+    int rc = ts_run_emulate_protocol_case(
+        app,
+        "/ext/apps_data/proto_pirate/saved/t1_overlong_protocol.sub",
+        sub_overlong,
+        "OverlongProto_",
+        &now_ms,
+        err_buf,
+        err_cap);
+    if(rc != 0) {
+        return rc;
+    }
+
+    /* Case 2: Exact boundary 15-char Protocol: value -> truncated to 14 chars + NUL */
+    const char* sub_boundary =
+        "Filetype: Flipper SubGhz Key File\n"
+        "Version: 1\n"
+        "Frequency: 433920000\n"
+        "Preset: FuriHalSubGhzPresetOok650Async\n"
+        "Protocol: BoundaryProto15\n"
+        "Bit: 64\n"
+        "Key: 41 12 34 56 00 05 00 00\n"
+        "Serial: 1193046\n"
+        "Btn: 1\n"
+        "Cnt: 5\n";
+
+    rc = ts_run_emulate_protocol_case(
+        app,
+        "/ext/apps_data/proto_pirate/saved/t1_boundary_protocol.sub",
+        sub_boundary,
+        "BoundaryProto1",
+        &now_ms,
+        err_buf,
+        err_cap);
+    if(rc != 0) {
+        return rc - 100;
+    }
+
+    /* Case 3: Missing Protocol: key -> must keep "Unknown" fallback instead of overwriting with "" */
+    const char* sub_missing =
+        "Filetype: Flipper SubGhz Key File\n"
+        "Version: 1\n"
+        "Frequency: 433920000\n"
+        "Preset: FuriHalSubGhzPresetOok650Async\n"
+        "Bit: 64\n"
+        "Key: 41 12 34 56 00 05 00 00\n"
+        "Serial: 1193046\n"
+        "Btn: 1\n"
+        "Cnt: 5\n";
+
+    rc = ts_run_emulate_protocol_case(
+        app,
+        "/ext/apps_data/proto_pirate/saved/t1_missing_protocol.sub",
+        sub_missing,
+        "Unknown",
+        &now_ms,
+        err_buf,
+        err_cap);
+    if(rc != 0) {
+        return rc - 200;
+    }
+
+    protopirate_app_free(app);
+    hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "heap corrupt after app free (%d)", hc);
+        return -300;
+    }
+    return 0;
+}
+
 

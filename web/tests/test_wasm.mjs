@@ -102,6 +102,22 @@ async function runProtoSuite() {
   console.log("Volatile RAM Keystore + VAG + Custom TX Preset + HW RSSI result:", ramKsRc);
   assert.equal(ramKsRc, 0, `RAM keystore / custom preset test failed: ${ramKsRc}`);
 
+  const emuErrCap = 512;
+  const emuErrPtr = instance.exports.ts_malloc(emuErrCap);
+  const emuBoundsRc = instance.exports.ts_test_emulate_protocol_name_bounds(emuErrPtr, emuErrCap);
+  const emuErrMsg = readCString(new Uint8Array(instance.exports.memory.buffer), emuErrPtr);
+  instance.exports.ts_free(emuErrPtr);
+  console.log(
+    "Emulate protocol name bounds / heap overflow regression result:",
+    emuBoundsRc,
+    emuErrMsg || "OK"
+  );
+  assert.equal(
+    emuBoundsRc,
+    0,
+    `Emulate protocol name bounds test failed (${emuBoundsRc}): ${emuErrMsg}`
+  );
+
   const rptCap = 8192;
   const rptPtr = instance.exports.ts_malloc(rptCap);
   const passed = instance.exports.ts_test_all_roundtrips(rptPtr, rptCap);

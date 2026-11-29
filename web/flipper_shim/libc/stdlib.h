@@ -38,3 +38,4 @@ void abort(void);
 
 size_t pp_libc_heap_used(void);
 size_t pp_libc_heap_free(void);
+int pp_libc_heap_check(void);

@@ -1047,6 +1047,16 @@ static bool
     return true;
 }
 
+static void emu_copy_protocol_name(char* dst, const char* src) {
+    if(!dst) return;
+    if(!src) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, src, PROTOPIRATE_PROTOCOL_NAME_MAX - 1);
+    dst[PROTOPIRATE_PROTOCOL_NAME_MAX - 1] = '\0';
+}
+
 static void plugin_on_enter(ProtoPirateApp* app) {
     if(!g_host_api->ensure_view_about || !g_host_api->ensure_view_about(app)) {
         notification_message(app->notifications, &sequence_error);
@@ -1096,7 +1106,7 @@ static void plugin_on_enter(ProtoPirateApp* app) {
     memset(emulate_context, 0, sizeof(EmulateContext));
     EmulateContext* ctx = emulate_context;
 
-    ctx->protocol_name = malloc(PROTOPIRATE_PROTOCOL_NAME_MAX);
+    ctx->protocol_name = calloc(1, PROTOPIRATE_PROTOCOL_NAME_MAX);
     if(!ctx->protocol_name) {
         FURI_LOG_E(TAG, "Failed to allocate protocol name string");
         emulate_context_free();
@@ -1173,9 +1183,19 @@ static void plugin_on_enter(ProtoPirateApp* app) {
     FuriString* protocol_buffer = furi_string_alloc();
     if(!flipper_format_read_string(ctx->flipper_format, EMU_PRESET_KEY_PROTOCOL, protocol_buffer)) {
         FURI_LOG_E(TAG, "Failed to read protocol name");
-        strcpy(ctx->protocol_name, "Unknown");
+        emu_copy_protocol_name(ctx->protocol_name, "Unknown");
+    } else {
+        const char* protocol_cstr = furi_string_get_cstr(protocol_buffer);
+        const size_t protocol_len = strlen(protocol_cstr);
+        if(protocol_len >= PROTOPIRATE_PROTOCOL_NAME_MAX) {
+            FURI_LOG_W(
+                TAG,
+                "Protocol name length (%zu) exceeds max (%u), truncating",
+                protocol_len,
+                (unsigned)(PROTOPIRATE_PROTOCOL_NAME_MAX - 1));
+        }
+        emu_copy_protocol_name(ctx->protocol_name, protocol_cstr);
     }
-    strcpy(ctx->protocol_name, furi_string_get_cstr(protocol_buffer));
     furi_string_free(protocol_buffer);
 
     ctx->replay_only = false;
@@ -1192,7 +1212,7 @@ static void plugin_on_enter(ProtoPirateApp* app) {
                                 !strcmp(ctx->protocol_name, "Mitsubishi v0")) ?
                                                                          4U :
                                                                          2U;
-        strcpy(ctx->protocol_name, KIA_PROTOCOL_V0_NAME);
+        emu_copy_protocol_name(ctx->protocol_name, KIA_PROTOCOL_V0_NAME);
         flipper_format_rewind(ctx->flipper_format);
         flipper_format_insert_or_update_string_cstr(
             ctx->flipper_format, EMU_PRESET_KEY_PROTOCOL, KIA_PROTOCOL_V0_NAME);
@@ -1201,7 +1221,7 @@ static void plugin_on_enter(ProtoPirateApp* app) {
     }
 
     if(!strcmp(ctx->protocol_name, "Land Rover V0")) {
-        strcpy(ctx->protocol_name, "Honda V2");
+        emu_copy_protocol_name(ctx->protocol_name, "Honda V2");
         flipper_format_rewind(ctx->flipper_format);
         flipper_format_insert_or_update_string_cstr(
             ctx->flipper_format, EMU_PRESET_KEY_PROTOCOL, "Honda V2");
@@ -1210,7 +1230,7 @@ static void plugin_on_enter(ProtoPirateApp* app) {
     const char* canonical_protocol =
         protopirate_protocol_catalog_canonical_name(ctx->protocol_name);
     if(canonical_protocol && strcmp(ctx->protocol_name, canonical_protocol) != 0) {
-        strcpy(ctx->protocol_name, canonical_protocol);
+        emu_copy_protocol_name(ctx->protocol_name, canonical_protocol);
         flipper_format_rewind(ctx->flipper_format);
         flipper_format_insert_or_update_string_cstr(
             ctx->flipper_format, EMU_PRESET_KEY_PROTOCOL, canonical_protocol);

@@ -230,6 +230,30 @@ size_t pp_libc_heap_free(void) {
     return (heap_used_bytes < virtual_cap) ? (virtual_cap - heap_used_bytes) : 0;
 }
 
+int pp_libc_heap_check(void) {
+    if(heap_brk == 0) return 0;
+    const uintptr_t heap_start = ((uintptr_t)&__heap_base + 15U) & ~(uintptr_t)15U;
+    Block* prev = NULL;
+    Block* b = heap_head;
+    size_t steps = 0;
+    while(b != NULL) {
+        if(++steps > 1000000U) return -1;
+        uintptr_t addr = (uintptr_t)b;
+        if(addr < heap_start || addr + sizeof(Block) > heap_brk) return -2;
+        if(b->magic != BLOCK_MAGIC) return -3;
+        if(b->free > 1U) return -4;
+        if(b->prev != prev) return -5;
+        if(b->size == 0 || (b->size & 15U) != 0) return -6;
+        uintptr_t end = addr + sizeof(Block) + b->size;
+        if(end < addr || end > heap_brk) return -7;
+        if(b->next != NULL && (uintptr_t)b->next != end) return -8;
+        prev = b;
+        b = b->next;
+    }
+    if(prev != heap_tail) return -9;
+    return 0;
+}
+
 /* ---------------- Memory & String ---------------- */
 
 void* memcpy(void* dest, const void* src, size_t n) {
