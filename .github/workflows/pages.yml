@@ -5,9 +5,10 @@ on:
     branches:
       - browser-port-wasm
       - main
-    paths:
-      - "web/dist/**"
-      - ".github/workflows/pages.yml"
+  pull_request:
+    branches:
+      - browser-port-wasm
+      - main
   workflow_dispatch:
 
 permissions:
@@ -20,33 +21,71 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare static site bundle from web/dist
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install WASM build toolchain
         run: |
-          if [ ! -f web/dist/index.html ]; then
-            echo "Error: web/dist/index.html not found on branch $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld python3-pil
+          mkdir -p "$HOME/.local/share/pp_binaryen"
+          npm --prefix "$HOME/.local/share/pp_binaryen" install --no-save binaryen
+          clang --version
+          wasm-ld --version
+          "$HOME/.local/share/pp_binaryen/node_modules/binaryen/bin/wasm2js" --version
+          python3 -c "import PIL; print('Pillow OK')"
+
+      - name: Build WASM and wasm2js bundles from source
+        run: python3 web/build.py --clean
+
+      - name: Run full test suite (blocking gate)
+        run: |
+          node web/tests/test_wasm.mjs
+          node web/tests/test_hackrf_webusb.mjs
+          node web/tests/test_web_serial.mjs
+          node web/tests/test_hardware_radio.mjs
+
+      - name: Prepare static site bundle from web/dist
+        if: github.event_name != 'pull_request'
+        run: |
+          for f in index.html protopirate.wasm bf_worker.wasm protopirate_js.mjs bf_worker_js.mjs; do
+            if [ ! -f "web/dist/$f" ]; then
+              echo "Error: web/dist/$f not found after build" >&2
+              exit 1
+            fi
+          done
           mkdir -p _site
           cp -r web/dist/. _site/
           touch _site/.nojekyll
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
+  deploy:
+    needs: build-and-test
+    if: github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
