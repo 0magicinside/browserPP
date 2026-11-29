@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProtoPirates — Sub-GHz Protocol Analyzer (WebAssembly)</title>
+  <meta name="description" content="ProtoPirates ported natively to WebAssembly: real Flipper Zero UI, 26 Sub-GHz automotive protocols, Virtual CC1101 RF injection, TX pulse waveform inspector, persistent SD card VFS, and Web Worker bruteforce engines.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff8200'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='bold' font-size='14' fill='%23160900'%3EPP%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">PP</div>
+        <div class="brand-copy">
+          <h1>ProtoPirates <span class="brand-version">v4.1 WASM</span></h1>
+          <p class="brand-sub">Native C Firmware Port · Sub-GHz Automotive Protocol Analyzer</p>
+        </div>
+      </div>
+
+      <div class="telemetry-strip" aria-live="polite">
+        <div class="tele-item">
+          <span class="tele-label">Radio</span>
+          <span class="tele-val mono" id="stat-radio">Idle</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-label">Freq</span>
+          <span class="tele-val mono" id="stat-freq">433.920 MHz</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-label">Preset</span>
+          <span class="tele-val mono" id="stat-preset">AM270</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-label">RX RSSI</span>
+          <span class="tele-val mono" id="stat-rssi">-108.5 dBm</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-label">Emulate</span>
+          <span class="tele-val mono" id="stat-emulate">Locked</span>
+        </div>
+        <div class="tele-item">
+          <span class="tele-label">Keystore</span>
+          <span class="tele-val mono" id="stat-keystore">0 keys</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-subtle" id="btn-audio-toggle" aria-pressed="true">
+          Audio: On
+        </button>
+        <button type="button" class="btn btn-subtle" id="btn-reset-app" title="Reinitialize WASM firmware cleanly">
+          Reboot App
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left: Genuine Flipper Zero Hardware Unit -->
+      <section class="device-stage" aria-label="Flipper Zero Hardware Interface">
+        <div class="flipper-chassis" id="flipper-shell">
+          <div class="chassis-header">
+            <div class="led-housing" title="RGB Hardware Status LED">
+              <span class="status-led" id="hw-led"></span>
+              <span class="led-caption mono" id="hw-led-label">IDLE</span>
+            </div>
+            <div class="chassis-vent" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <div class="chassis-brand" aria-hidden="true">FLIPPER</div>
+          </div>
+
+          <div class="lcd-recess">
+            <canvas id="flipper-lcd" width="128" height="64" aria-label="ProtoPirates 128 by 64 Monochrome LCD Screen"></canvas>
+          </div>
+
+          <div class="controls-deck">
+            <div class="dpad" role="group" aria-label="5-way Directional Pad">
+              <button type="button" class="hw-btn dpad-up" data-key="0" id="btn-up" aria-label="Up">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 6l-7 8h14z"/></svg>
+              </button>
+              <button type="button" class="hw-btn dpad-left" data-key="3" id="btn-left" aria-label="Left">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 12l8-7v14z"/></svg>
+              </button>
+              <button type="button" class="hw-btn dpad-ok" data-key="4" id="btn-ok" aria-label="OK">
+                <span>OK</span>
+              </button>
+              <button type="button" class="hw-btn dpad-right" data-key="2" id="btn-right" aria-label="Right">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M18 12l-8-7v14z"/></svg>
+              </button>
+              <button type="button" class="hw-btn dpad-down" data-key="1" id="btn-down" aria-label="Down">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 18l7-8H5z"/></svg>
+              </button>
+            </div>
+
+            <div class="side-buttons">
+              <button type="button" class="hw-btn btn-back" data-key="5" id="btn-back" aria-label="Back">
+                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+                </svg>
+                <span class="hw-caption">BACK</span>
+              </button>
+              <div class="ir-window" aria-hidden="true" title="Sub-GHz / IR Transceiver Window"></div>
+            </div>
+          </div>
+
+          <div class="chassis-footer mono">
+            <span>[↑ ↓ ← →] D-Pad · [Enter] OK · [Esc / Bksp] Back · [Hold 0.5s] Long</span>
+          </div>
+        </div>
+
+        <!-- Contextual Direct Keyboard Input Bar (Visible when TextInput scene is active in WASM) -->
+        <div class="text-input-bar hidden" id="text-input-bar">
+          <div class="text-input-head">
+            <span class="ti-title">Firmware Text Input Active</span>
+            <span class="ti-hint mono">Type directly on keyboard or send below</span>
+          </div>
+          <form id="text-input-form" class="text-input-controls">
+            <input type="text" id="text-input-field" placeholder="Enter value (hex key, filename...)" autocomplete="off">
+            <button type="submit" class="btn btn-primary" id="btn-ti-save">Save / Submit</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Right: Virtual CC1101 RF & SD Card Hardware Workbench -->
+      <section class="workbench" aria-label="Virtual RF and Storage Workbench">
+        <nav class="tab-nav" role="tablist" aria-label="Workbench Sections">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="tab-rf" id="nav-tab-rf">RF &amp; Signal Lab</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-vfs" id="nav-tab-vfs">Virtual SD Card</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-bf" id="nav-tab-bf">Keystore &amp; Bruteforce</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-logs" id="nav-tab-logs">WASM Console</button>
+        </nav>
+
+        <!-- TAB 1: RF & Signal Lab -->
+        <div class="tab-panel active" id="tab-rf" role="tabpanel" aria-labelledby="nav-tab-rf">
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>Hardware Radio Interface</h2>
+              <span class="section-badge mono" id="serial-badge">Disconnected</span>
+            </div>
+
+            <div class="action-row serial-connect-row">
+              <select id="hw-radio-backend" class="serial-fap-select" title="Active Hardware Radio Backend">
+                <option value="flipper-serial" selected>Flipper Zero (Web Serial / Bridge .fap)</option>
+                <option value="hackrf-webusb">HackRF One (WebUSB SDR)</option>
+              </select>
+              <button type="button" class="btn btn-primary" id="btn-serial-connect">Connect Flipper USB</button>
+              <span id="flipper-bridge-controls" class="serial-bridge-group">
+                <button type="button" class="btn btn-subtle" id="btn-serial-bridge" disabled>
+                  Install &amp; Start Bridge .fap
+                </button>
+                <select id="serial-fap-target" class="serial-fap-select" title="Firmware ABI target for Bridge .fap">
+                  <option value="auto" selected>FW: Auto-Detect</option>
+                  <option value="ofw_api88">Official FW 1.4+ / 1.5.x (API 88)</option>
+                  <option value="arf_api90">Flipper-ARF main / dev (API 90)</option>
+                  <option value="arf_api89">Flipper-ARF older dev (API 89)</option>
+                  <option value="momentum_api87">Momentum mntm-012 / dev (API 87)</option>
+                  <option value="momentum_api86">Momentum mntm-010 / 011 (API 86)</option>
+                  <option value="unleashed_api88">Unleashed 090–095 / dev (API 88)</option>
+                  <option value="unleashed_api87">Unleashed 083–089 (API 87)</option>
+                  <option value="doctor_005_api90">Doctor FW doctor-005 / dev (API 90, KS v2)</option>
+                  <option value="doctor_004_api90">Doctor FW doctor-001–004 (API 90)</option>
+                </select>
+                <a class="btn btn-subtle btn-xs" id="link-download-fap" href="./pp_bridge.fap" download="pp_bridge.fap">
+                  Download .fap
+                </a>
+              </span>
+              <span class="action-feedback mono" id="serial-status"></span>
+            </div>
+
+            <div class="serial-controls-grid">
+              <label class="field" id="field-hw-antenna">
+                <span>Antenna</span>
+                <select id="serial-ext-dev">
+                  <option value="0" selected>Internal CC1101 (0)</option>
+                  <option value="1">External CC1101 Module (1)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>RX / TX Preset</span>
+                <select id="serial-rx-preset">
+                  <option value="AUTO" selected>Auto (Sync ProtoPirates Preset — AM / FM / Custom)</option>
+                  <option value="AM270">AM270 (OOK 270 kHz)</option>
+                  <option value="AM650">AM650 (OOK 650 kHz)</option>
+                  <option value="FM238">FM238 (2-FSK ±2.38 kHz — Bridge / SDR)</option>
+                  <option value="FM12K">FM12K (2-FSK ±12 kHz — Bridge / SDR)</option>
+                  <option value="FM476">FM476 (2-FSK ±47.6 kHz — Bridge / SDR)</option>
+                  <option value="MSK99">MSK99 (99.97 kb/s — Bridge / SDR)</option>
+                  <option value="GFSK9">GFSK9 (9.99 kb/s — Bridge / SDR)</option>
+                  <option value="">Legacy CLI Standard AM (rx_raw only)</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="hackrf-sdr-controls" class="sdr-controls-panel hidden">
+              <div class="serial-controls-grid sdr-gain-grid">
+                <label class="field">
+                  <span>RX LNA Gain</span>
+                  <select id="hackrf-lna-gain">
+                    <option value="0">0 dB</option>
+                    <option value="8">8 dB</option>
+                    <option value="16">16 dB</option>
+                    <option value="24" selected>24 dB</option>
+                    <option value="32">32 dB</option>
+                    <option value="40">40 dB</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>RX VGA Gain (<span id="hackrf-vga-val" class="mono">30 dB</span>)</span>
+                  <input type="range" id="hackrf-vga-gain" min="0" max="62" step="2" value="30">
+                </label>
+                <label class="field">
+                  <span>TX VGA Gain (<span id="hackrf-txvga-val" class="mono">28 dB</span>)</span>
+                  <input type="range" id="hackrf-txvga-gain" min="0" max="47" step="1" value="28">
+                </label>
+              </div>
+              <div class="serial-toggles sdr-toggles">
+                <label class="toggle-control">
+                  <input type="checkbox" id="hackrf-amp-enable">
+                  <span>RF Preamp (+14 dB)</span>
+                </label>
+                <label class="toggle-control">
+                  <input type="checkbox" id="hackrf-ant-enable">
+                  <span>Antenna Port Bias-T (3.3V)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="serial-toggles">
+              <label class="toggle-control">
+                <input type="checkbox" id="serial-auto-rx" checked>
+                <span>Auto-Sync Receive RX &amp; Hopper</span>
+              </label>
+              <label class="toggle-control">
+                <input type="checkbox" id="serial-auto-tx">
+                <span>Auto-Forward Emulate TX</span>
+              </label>
+            </div>
+
+            <div class="serial-metrics mono">
+              <div><span class="meta-k">Device:</span> <span id="serial-dev-name">—</span></div>
+              <div><span class="meta-k" id="serial-bridge-label">Radio State:</span> <span id="serial-bridge-state">CLI Legacy</span></div>
+              <div><span class="meta-k">Mode:</span> <span id="serial-mode">idle</span></div>
+              <div><span class="meta-k">HW RSSI:</span> <span id="serial-hw-rssi">—</span></div>
+              <div><span class="meta-k">RX Pulses:</span> <span id="serial-pulse-count">0</span></div>
+              <div><span class="meta-k">Overruns:</span> <span id="serial-overrun-count">0</span></div>
+            </div>
+
+            <div class="inline-warn mono hidden" id="serial-warn"></div>
+
+            <p class="serial-note">
+              Unified hardware radio interface for USB Sub-GHz transceivers (<strong>Flipper Zero Web Serial</strong>
+              with firmware-matched <strong>Bridge .fap</strong> for <strong>OFW / Flipper-ARF / Momentum / Unleashed / Doctor FW</strong>,
+              and <strong>HackRF One WebUSB SDR</strong> with real-time 2 MSPS Low-IF OOK &amp; 2-FSK IQ DSP + TX).
+              Automatically synchronizes RX frequency, Hopper retuning, modulation preset, live HW RSSI, TX forwarding, and keystore unlock capabilities.
+            </p>
+          </div>
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>Real Protocol Encoder → Live RX Injector</h2>
+              <span class="section-badge mono">C Encoder · Zero Mocks</span>
+            </div>
+            <p class="section-desc">
+              Generates a real Flipper <code>.sub</code> key file on Virtual SD, runs ProtoPirates' native C protocol encoder to synthesize exact microsecond timings, and feeds pulses into the Virtual CC1101 RX FIFO.
+            </p>
+            <div class="form-grid">
+              <label class="field">
+                <span>Protocol</span>
+                <select id="gen-proto">
+                  <option value="Subaru">Subaru (64-bit AM)</option>
+                  <option value="Kia V0">Kia V0 (61-bit AM)</option>
+                  <option value="Kia V1">Kia V1 (57-bit FM)</option>
+                  <option value="Kia V2">Kia V2 (53-bit FM)</option>
+                  <option value="Kia V7">Kia V7 (64-bit AM)</option>
+                  <option value="Fiat V0">Fiat V0 (64-bit FM)</option>
+                  <option value="Ford V0">Ford V0 (64-bit FM)</option>
+                  <option value="Honda Static">Honda Static (64-bit AM)</option>
+                  <option value="Honda V1">Honda V1 (68-bit FM)</option>
+                  <option value="Honda V2">Honda V2 (81-bit FM)</option>
+                  <option value="Mazda V0">Mazda V0 (64-bit FM)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Frequency</span>
+                <select id="gen-freq">
+                  <option value="433920000">433.920 MHz</option>
+                  <option value="315000000">315.000 MHz</option>
+                  <option value="868350000">868.350 MHz</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Preset</span>
+                <select id="gen-preset">
+                  <option value="FuriHalSubGhzPresetOok650Async">AM650 (OOK 650)</option>
+                  <option value="FuriHalSubGhzPresetOok270Async">AM270 (OOK 270)</option>
+                  <option value="FuriHalSubGhzPreset2FSKDev238Async">FM238 (2FSK 2.38)</option>
+                  <option value="FuriHalSubGhzPreset2FSKDev476Async">FM476 (2FSK 4.76)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Serial (Hex)</span>
+                <input type="text" id="gen-serial" value="123456" maxlength="8" class="mono">
+              </label>
+              <label class="field">
+                <span>Button (Hex)</span>
+                <input type="text" id="gen-btn" value="01" maxlength="2" class="mono">
+              </label>
+              <label class="field">
+                <span>Counter (Hex)</span>
+                <input type="text" id="gen-cnt" value="0005" maxlength="8" class="mono">
+              </label>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn btn-primary" id="btn-gen-inject">Save .sub &amp; Inject RF into RX</button>
+              <button type="button" class="btn btn-subtle" id="btn-gen-only">Save .sub Only</button>
+              <span class="action-feedback mono" id="gen-status"></span>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>Virtual CC1101 Carrier (Remote Analyzer)</h2>
+              <span class="section-badge mono" id="carrier-badge">Carrier Off</span>
+            </div>
+            <div class="carrier-row">
+              <label class="field field-compact">
+                <span>Carrier MHz</span>
+                <input type="number" id="carrier-freq" value="433.92" step="0.01" min="300" max="928" class="mono">
+              </label>
+              <label class="field field-grow">
+                <span>RSSI: <strong id="carrier-rssi-val" class="mono">-42 dBm</strong></span>
+                <input type="range" id="carrier-rssi" min="-110" max="-15" value="-42">
+              </label>
+              <label class="toggle-control">
+                <input type="checkbox" id="carrier-active">
+                <span>Carrier Active</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>TX Pulse Waveform Capture</h2>
+              <span class="section-badge mono" id="tx-summary">No TX captured yet</span>
+            </div>
+            <div class="scope-wrap">
+              <canvas id="tx-scope" height="150" aria-label="Captured Sub-GHz TX RF Pulse Oscilloscope"></canvas>
+              <div class="scope-tooltip mono hidden" id="tx-tooltip"></div>
+            </div>
+            <div class="scope-controls">
+              <label class="field-inline">
+                <span>Zoom</span>
+                <input type="range" id="tx-zoom" min="1" max="160" value="32">
+              </label>
+              <label class="field-inline">
+                <span>Pan</span>
+                <input type="range" id="tx-pan" min="0" max="100" value="0">
+              </label>
+              <div class="scope-btns">
+                <button type="button" class="btn btn-subtle" id="btn-loopback-tx" disabled>Loopback TX → RX</button>
+                <button type="button" class="btn btn-subtle" id="btn-serial-tx" disabled>Send TX via Hardware Radio</button>
+                <button type="button" class="btn btn-subtle" id="btn-export-raw" disabled>Export RAW .sub</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Virtual SD Card -->
+        <div class="tab-panel" id="tab-vfs" role="tabpanel" aria-labelledby="nav-tab-vfs">
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>Virtual SD Card (IndexedDB Persistent)</h2>
+              <div class="header-actions">
+                <span class="section-badge mono" id="vfs-count-badge">0 files</span>
+                <button type="button" class="btn btn-subtle btn-xs" id="btn-vfs-reset">Wipe /ext</button>
+              </div>
+            </div>
+
+            <div class="inline-warn mono hidden" id="vfs-storage-warn"></div>
+
+            <div class="upload-dropzone" id="vfs-dropzone">
+              <input type="file" id="vfs-upload-input" multiple accept=".sub,.psf,.txt,.ks">
+              <p>Drop Flipper <code>.sub</code>, <code>.psf</code>, or <code>Encryption: 0</code> keystore files here, or <button type="button" class="link-btn" id="btn-vfs-browse">browse disk</button>.</p>
+              <p class="drop-sub">Automatically routed into <code>/ext/subghz/</code>, <code>/ext/apps_data/proto_pirate/saved/</code>, or custom keystore path.</p>
+            </div>
+
+            <div class="vfs-filter-row">
+              <button type="button" class="chip active" data-vfs-filter="all">All Files</button>
+              <button type="button" class="chip" data-vfs-filter="/ext/subghz">/ext/subghz</button>
+              <button type="button" class="chip" data-vfs-filter="/ext/apps_data/proto_pirate">/ext/.../proto_pirate</button>
+              <button type="button" class="chip" data-vfs-filter="/app/assets">/app/assets (RO)</button>
+            </div>
+
+            <div class="vfs-list" id="vfs-list" role="region" aria-label="Virtual SD Files"></div>
+          </div>
+
+          <div class="panel-section hidden" id="vfs-inspector">
+            <div class="section-header">
+              <h3 class="mono" id="vfs-inspect-path">/ext/...</h3>
+              <button type="button" class="btn btn-subtle btn-xs" id="btn-inspect-close">Close</button>
+            </div>
+            <pre class="code-preview mono" id="vfs-inspect-content"></pre>
+          </div>
+        </div>
+
+        <!-- TAB 3: Keystore & Bruteforce -->
+        <div class="tab-panel" id="tab-bf" role="tabpanel" aria-labelledby="nav-tab-bf">
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>KeeLoq / VAG Keystore &amp; Hardware Enclave (RAM-Only Unlock)</h2>
+              <span class="section-badge mono" id="ks-badge">Checking...</span>
+            </div>
+            <div class="info-callout" id="ks-enclave-notice">
+              <strong>Real Cryptographic Behavior — Zero Key Fabrication:</strong>
+              ProtoPirates ships hardware-encrypted <code>/app/assets/keystore/encrypted</code> &amp;
+              <code>/app/assets/keystore/vag</code> (<code>Encryption: 1</code>) locked to the Flipper Zero STM32WB55
+              hardware enclave. With <strong>Bridge .fap</strong> connected, click
+              <strong>Unlock Keystores via Flipper (RAM only)</strong> so your Flipper decrypts them on-device into
+              <strong>volatile Browser WASM RAM</strong> (never stored in IndexedDB/disk, wiped on tab close or Clear RAM),
+              or upload your own plaintext <code>Encryption: 0</code> keystore file below.
+            </div>
+            <div class="ks-meta-grid mono">
+              <div><span class="meta-k">Std Keys Loaded:</span> <span id="ks-loaded-count">0</span></div>
+              <div><span class="meta-k">VAG Keys Loaded:</span> <span id="ks-vag-count">0</span></div>
+              <div><span class="meta-k">Keystore Source:</span> <span id="ks-source">none</span></div>
+              <div><span class="meta-k">HW Encrypted Asset Seen:</span> <span id="ks-hw-flag">false</span></div>
+              <div><span class="meta-k">Last Keystore Path:</span> <span id="ks-last-path">—</span></div>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn btn-primary" id="btn-ks-flipper" disabled>
+                Unlock Keystores via Flipper (RAM only)
+              </button>
+              <button type="button" class="btn btn-subtle" id="btn-ks-clear-ram" disabled>
+                Clear RAM Keys
+              </button>
+              <input type="file" id="ks-upload-input" class="hidden" accept=".txt,.ks,*">
+              <button type="button" class="btn btn-subtle" id="btn-ks-upload">Upload Plaintext Keystore (Encryption: 0)</button>
+              <span class="action-feedback mono" id="ks-upload-status"></span>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header">
+              <h2>Web Worker Bruteforce Offload (bf_worker.wasm)</h2>
+              <span class="section-badge mono" id="bf-badge">Idle</span>
+            </div>
+            <p class="section-desc">
+              Runs real PSA TEA (33.5M candidate space) and Renault Hitag2 (262,144 candidate space) recovery in a dedicated background Web Worker so the 128×64 LCD stays responsive at 60 FPS. Trigger bruteforce natively inside ProtoPirates via <strong>SavedInfo / ReceiverInfo → BF</strong>.
+            </p>
+            <div class="bf-status-box mono" id="bf-details">No active bruteforce job.</div>
+            <div class="action-row">
+              <button type="button" class="btn btn-subtle" id="btn-bf-cancel" disabled>Terminate Active Worker</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: WASM Console -->
+        <div class="tab-panel" id="tab-logs" role="tabpanel" aria-labelledby="nav-tab-logs">
+          <div class="panel-section panel-fill">
+            <div class="section-header">
+              <h2>WASM Runtime &amp; Virtual CC1101 Log</h2>
+              <div class="header-actions">
+                <button type="button" class="btn btn-subtle btn-xs" id="btn-logs-clear">Clear</button>
+                <button type="button" class="btn btn-subtle btn-xs" id="btn-logs-copy">Copy</button>
+              </div>
+            </div>
+            <pre class="console-output mono" id="console-output" aria-live="off"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+name: Deploy ProtoPirates Web to GitHub Pages
+
+on:
+  push:
+    branches:
+      - browser-port-wasm
+      - main
+    paths:
+      - "web/dist/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare static site bundle from web/dist
+        run: |
+          if [ ! -f web/dist/index.html ]; then
+            echo "Error: web/dist/index.html not found on branch $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          mkdir -p _site
+          cp -r web/dist/. _site/
+          touch _site/.nojekyll
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

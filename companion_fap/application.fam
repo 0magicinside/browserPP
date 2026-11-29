@@ -1,0 +1,18 @@
+App(
+    appid="pp_bridge",
+    name="ProtoPirate Bridge",
+    apptype=FlipperAppType.EXTERNAL,
+    targets=["f7"],
+    entry_point="pp_bridge_app",
+    requires=[
+        "gui",
+        "cli",
+        "storage",
+    ],
+    stack_size=4 * 1024,
+    fap_description="USB Bridge for ProtoPirates WebAssembly: FM/2-FSK RX/TX, Custom Presets, RSSI & Keystore",
+    fap_version="1.0",
+    fap_icon="pp_bridge_10px.png",
+    fap_category="Sub-GHz",
+    sources=["pp_bridge_app.c"],
+)

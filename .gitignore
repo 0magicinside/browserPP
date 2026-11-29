@@ -1,0 +1,8 @@
+/dist/
+companion_fap/dist/
+.vscode
+.clangd
+.editorconfig
+.env
+.ufbt
+.DS_Store
