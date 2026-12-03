@@ -21,42 +21,44 @@ _ENABLE_WELCOME_SCREEN = ProtoPirateDefineEnabled("ENABLE_WELCOME_SCREEN")
 _EMBEDDED_FALS = ProtoPirateDefineEnabled("EMBEDDED_FALS")
 
 _MAIN_APP_SOURCES = [
-    "*.c*",
-    "!web",
-    "!companion_fap",
-    "!helpers/protopirate_models.c",
-    "!helpers/variable_item_list.c",
-    "!protocols/plugins",
-    "!scenes/plugins",
-    "!protocols",
-    "!protopirate_emulate_plugin.c",
-    "!protopirate_sub_decode_plugin.c",
-    "!protopirate_timing_tuner_plugin.c",
-    "!protopirate_bruteforce_plugin.c",
-    "!protopirate_saved_info_plugin.c",
-    "!protopirate_about_plugin.c",
-    "!protopirate_config_plugin.c",
-    "!helpers/protopirate_models.c",
-    "!protopirate_remote_analyzer_plugin.c",
-    "!protopirate_welcome_plugin.c",
-    "!views/protopirate_remote_analyzer.c",
-    "!helpers/RemoteAnalyzer/protopirate_remote_analyzer_worker.c",
-    "!helpers/RemoteAnalyzer/cc1101.c",
-    "!helpers/protopirate_settings.c",
+    "protopirate_app.c",
+    "protopirate_history.c",
+    "helpers/protopirate_bruteforce_host.c",
+    "helpers/protopirate_plugins.c",
+    "helpers/protopirate_plugins_host_api.c",
+    "helpers/protopirate_protocol_plugin_host.c",
+    "helpers/protopirate_radio.c",
+    "helpers/protopirate_saved_match.c",
+    "helpers/protopirate_settings_plugin_helpers.c",
+    "helpers/protopirate_storage.c",
+    "helpers/protopirate_txrx.c",
+    "helpers/protopirate_views.c",
+    "helpers/radio_device_loader.c",
     "protocols/protocol_items.c",
     "protocols/protocols_common.c",
-    "!raw_file_reader.c",
+    "scenes/protopirate_scene.c",
+    "scenes/protopirate_scene_about.c",
+    "scenes/protopirate_scene_need_saving.c",
+    "scenes/protopirate_scene_receiver.c",
+    "scenes/protopirate_scene_receiver_config.c",
+    "scenes/protopirate_scene_receiver_info.c",
+    "scenes/protopirate_scene_remote_analyzer.c",
+    "scenes/protopirate_scene_saved.c",
+    "scenes/protopirate_scene_saved_info.c",
+    "scenes/protopirate_scene_start.c",
+    "scenes/protopirate_scene_sub_decode.c",
+    "scenes/protopirate_scene_welcome.c",
+    "views/protopirate_receiver.c",
 ]
 
-if not _ENABLE_TIMING_TUNER:
+if _ENABLE_TIMING_TUNER:
     _MAIN_APP_SOURCES += [
-        "!protopirate_scene_timing_tuner.c",
-        "!protocol_timings.c",
+        "scenes/protopirate_scene_timing_tuner.c",
     ]
 
-if not _ENABLE_EMULATE:
+if _ENABLE_EMULATE:
     _MAIN_APP_SOURCES += [
-        "!protopirate_scene_emulate.c",
+        "scenes/protopirate_scene_emulate.c",
     ]
 
 
