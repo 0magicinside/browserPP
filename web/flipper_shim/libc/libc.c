@@ -84,6 +84,10 @@ static Block* split_block(Block* blk, size_t size) {
 
 void* malloc(size_t size) {
     heap_init();
+    if(size > SIZE_MAX - sizeof(Block) - 16U) {
+        errno = ENOMEM;
+        return NULL;
+    }
     if(size == 0) size = 16;
     size = align16(size);
 
@@ -100,6 +104,10 @@ void* malloc(size_t size) {
     if(heap_tail && heap_tail->free &&
        ((uintptr_t)heap_tail + sizeof(Block) + heap_tail->size == heap_brk)) {
         size_t extra = size - heap_tail->size;
+        if(extra > UINTPTR_MAX - heap_brk) {
+            errno = ENOMEM;
+            return NULL;
+        }
         uintptr_t new_brk = heap_brk + extra;
         if(!ensure_heap_space(new_brk)) {
             errno = ENOMEM;
@@ -113,6 +121,10 @@ void* malloc(size_t size) {
     }
 
     uintptr_t blk_addr = heap_brk;
+    if(sizeof(Block) + size > UINTPTR_MAX - blk_addr) {
+        errno = ENOMEM;
+        return NULL;
+    }
     uintptr_t new_brk = blk_addr + sizeof(Block) + size;
     if(!ensure_heap_space(new_brk)) {
         errno = ENOMEM;
@@ -187,6 +199,10 @@ void* realloc(void* ptr, size_t size) {
     if(!ptr) return malloc(size);
     if(size == 0) {
         free(ptr);
+        return NULL;
+    }
+    if(size > SIZE_MAX - sizeof(Block) - 16U) {
+        errno = ENOMEM;
         return NULL;
     }
     Block* b = (Block*)((uint8_t*)ptr - sizeof(Block));
@@ -607,7 +623,10 @@ long long strtoll(const char* nptr, char** endptr, int base) {
         errno = ERANGE;
         return neg ? LLONG_MIN : LLONG_MAX;
     }
-    return neg ? -(long long)v : (long long)v;
+    if(neg) {
+        return (v == (uint64_t)LLONG_MAX + 1ULL) ? LLONG_MIN : -(long long)v;
+    }
+    return (long long)v;
 }
 
 unsigned long strtoul(const char* nptr, char** endptr, int base) {
@@ -692,12 +711,16 @@ double strtod(const char* nptr, char** endptr) {
         if(isdigit((uint8_t)*s)) {
             int exp = 0;
             while(isdigit((uint8_t)*s)) {
-                exp = exp * 10 + (*s - '0');
+                if(exp < 400) exp = exp * 10 + (*s - '0');
                 s++;
             }
-            double pow10 = 1.0;
-            while(exp-- > 0) pow10 *= 10.0;
-            val = eneg ? (val / pow10) : (val * pow10);
+            if(exp >= 400) {
+                val = eneg ? 0.0 : (val == 0.0 ? 0.0 : (double)INFINITY);
+            } else {
+                double pow10 = 1.0;
+                while(exp-- > 0) pow10 *= 10.0;
+                val = eneg ? (val / pow10) : (val * pow10);
+            }
         } else {
             s = exp_start;
         }
@@ -917,13 +940,72 @@ static void fmt_float(FmtOut* o, double v, int flags, int width, int prec, bool 
     }
     if(prec > 9) prec = 9;
 
+    if(v >= 1e19) {
+        int exp10 = 0;
+        double m = v;
+        while(m >= 10.0) {
+            m /= 10.0;
+            exp10++;
+        }
+        int mprec = (prec > 6) ? 6 : prec;
+        uint64_t mscale = 1;
+        for(int i = 0; i < mprec; i++) mscale *= 10ULL;
+        uint64_t mscaled = (uint64_t)(m * (double)mscale + 0.5);
+        if(mscaled >= 10ULL * mscale) {
+            mscaled /= 10ULL;
+            exp10++;
+        }
+        uint64_t mint = mscaled / mscale;
+        uint64_t mfrac = mscaled % mscale;
+        char ebuf[40];
+        int epos = 0;
+        if(neg)
+            ebuf[epos++] = '-';
+        else if(flags & FL_PLUS)
+            ebuf[epos++] = '+';
+        else if(flags & FL_SPACE)
+            ebuf[epos++] = ' ';
+        ebuf[epos++] = (char)('0' + (mint % 10ULL));
+        if(mprec > 0) {
+            char ftmp[8];
+            int fl = mprec;
+            for(int i = mprec - 1; i >= 0; i--) {
+                ftmp[i] = (char)('0' + (mfrac % 10ULL));
+                mfrac /= 10ULL;
+            }
+            if(is_g && !(flags & FL_ALT)) {
+                while(fl > 0 && ftmp[fl - 1] == '0') fl--;
+            }
+            if(fl > 0 || (flags & FL_ALT)) {
+                ebuf[epos++] = '.';
+                for(int i = 0; i < fl; i++) ebuf[epos++] = ftmp[i];
+            }
+        }
+        ebuf[epos++] = upper ? 'E' : 'e';
+        ebuf[epos++] = '+';
+        if(exp10 >= 100) {
+            ebuf[epos++] = (char)('0' + (exp10 / 100) % 10);
+        }
+        ebuf[epos++] = (char)('0' + (exp10 / 10) % 10);
+        ebuf[epos++] = (char)('0' + (exp10 % 10));
+        int pad = (width > epos) ? (width - epos) : 0;
+        if(!(flags & FL_LEFT)) out_rep(o, ' ', pad);
+        out_str(o, ebuf, (size_t)epos);
+        if(flags & FL_LEFT) out_rep(o, ' ', pad);
+        return;
+    }
+
     uint64_t scale = 1;
     for(int i = 0; i < prec; i++) scale *= 10ULL;
 
-    double scaled_d = v * (double)scale + 0.5;
-    uint64_t scaled = (uint64_t)scaled_d;
-    uint64_t int_part = scaled / scale;
-    uint64_t frac_part = scaled % scale;
+    uint64_t int_part = (uint64_t)v;
+    double rem = v - (double)int_part;
+    if(rem < 0.0) rem = 0.0;
+    uint64_t frac_part = (uint64_t)(rem * (double)scale + 0.5);
+    if(frac_part >= scale) {
+        frac_part -= scale;
+        int_part++;
+    }
 
     char ibuf[32];
     int ilen = 0;

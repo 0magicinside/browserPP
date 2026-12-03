@@ -118,6 +118,14 @@ async function runProtoSuite() {
     `Emulate protocol name bounds test failed (${emuBoundsRc}): ${emuErrMsg}`
   );
 
+  const hardErrCap = 512;
+  const hardErrPtr = instance.exports.ts_malloc(hardErrCap);
+  const hardRc = instance.exports.ts_test_shim_hardening(hardErrPtr, hardErrCap);
+  const hardErrMsg = readCString(new Uint8Array(instance.exports.memory.buffer), hardErrPtr);
+  instance.exports.ts_free(hardErrPtr);
+  console.log("Shim/VFS/libc hardening regression result:", hardRc, hardErrMsg || "OK");
+  assert.equal(hardRc, 0, `Shim hardening test failed (${hardRc}): ${hardErrMsg}`);
+
   const rptCap = 8192;
   const rptPtr = instance.exports.ts_malloc(rptCap);
   const passed = instance.exports.ts_test_all_roundtrips(rptPtr, rptCap);
@@ -1047,6 +1055,97 @@ async function runCustomPlainKeystoreStartMenuTests() {
   console.log("=== CUSTOM ENCRYPTION:0 START MENU & RECEIVE PERSISTENCE TESTS PASSED! ===");
 }
 
+async function runHardeningE2ETests() {
+  console.log("=== 9. Verifying JSON escaping, status length clamping, & exact-cap RAW/INT32_MIN injection ===");
+  const { instance } = await WebAssembly.instantiate(
+    fs.readFileSync(path.join(DIST, "protopirate.wasm")),
+    {}
+  );
+  const ex = instance.exports;
+  const mem = () => new Uint8Array(ex.memory.buffer);
+  const vfsWriteBytes = (vfsPath, buf) => {
+    const pp = writeCString(instance, vfsPath);
+    const dp = ex.pp_malloc(buf.length);
+    mem().set(buf, dp);
+    const rc = ex.pp_vfs_write_file(pp, dp, buf.length);
+    ex.pp_free(pp);
+    ex.pp_free(dp);
+    assert.equal(rc, 1, `Failed writing VFS ${vfsPath}`);
+  };
+
+  ex.pp_vfs_boot();
+  assert.equal(ex.pp_init(300, Date.now()), 1);
+  ex.pp_tick(350);
+
+  // 1. Filenames containing quotes and backslashes must serialize as valid JSON in pp_vfs_list
+  const trickyPath = '/ext/subghz/quote"back\\slash.sub';
+  vfsWriteBytes(trickyPath, Buffer.from("Filetype: Test\n", "utf8"));
+  {
+    const pp = writeCString(instance, "/ext/subghz");
+    const op = ex.pp_malloc(16384);
+    const n = ex.pp_vfs_list(pp, op, 16384);
+    const jsonStr = Buffer.from(mem().subarray(op, op + n)).toString("utf8");
+    ex.pp_free(pp);
+    ex.pp_free(op);
+    const list = JSON.parse(jsonStr);
+    const found = list.find((it) => it.path === trickyPath);
+    assert.ok(found, `Expected JSON-escaped path ${trickyPath} to round-trip cleanly`);
+  }
+
+  // 2. Keystore path with quotes/backslashes must serialize as valid JSON in pp_get_radio_status_json
+  const trickyKsPath = '/ext/subghz/assets/ks"quote\\test.txt';
+  const ksContent = Buffer.from(
+    "Filetype: Flipper SubGhz Keystore File\nVersion: 0\nEncryption: 0\n0102030405060708:1:TestKey\n",
+    "utf8"
+  );
+  vfsWriteBytes(trickyKsPath, ksContent);
+  {
+    const kp = writeCString(instance, trickyKsPath);
+    assert.equal(ex.pp_vfs_reload_keystore(kp), 1, "Reloading keystore with quotes/backslash in path failed");
+    ex.pp_free(kp);
+
+    const p = ex.pp_malloc(1024);
+    const n = ex.pp_get_radio_status_json(p, 1024);
+    const st = JSON.parse(Buffer.from(mem().subarray(p, p + n)).toString("utf8"));
+    ex.pp_free(p);
+    assert.equal(st.keystore_path, trickyKsPath, "Status JSON must preserve exact escaped keystore_path");
+
+    // Verify tiny buffer clamps returned length to <= cap - 1 instead of returning snprintf overflow count
+    const tinyCap = 32;
+    const tp = ex.pp_malloc(tinyCap);
+    const tn = ex.pp_get_radio_status_json(tp, tinyCap);
+    ex.pp_free(tp);
+    assert.ok(tn <= tinyCap - 1, `pp_get_radio_status_json returned unclamped length ${tn} >= ${tinyCap}`);
+  }
+
+  // 3. Exact 256-byte RAW .sub without trailing newline + INT32_MIN pulse injection
+  const rawTail = "RAW_Data: 500 -500 -2147483648 400";
+  const rawHdr =
+    "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: 433920000\nProtocol: RAW\n# ";
+  const padLen = 256 - rawHdr.length - 1 - rawTail.length;
+  const exactRaw = Buffer.from(rawHdr + "9".repeat(padLen) + "\n" + rawTail, "utf8");
+  assert.equal(exactRaw.length, 256);
+  const rawPath = "/ext/subghz/exact256_nonul.sub";
+  vfsWriteBytes(rawPath, exactRaw);
+  {
+    const rp = writeCString(instance, rawPath);
+    const cnt = ex.pp_inject_sub_file(rp);
+    ex.pp_free(rp);
+    assert.equal(cnt, 3, `Expected 3 coalesced pulses (500, -500+-2147483648, 400), got ${cnt}`);
+  }
+
+  // 4. pp_inject_raw_pulses with INT32_MIN must not trap or corrupt
+  {
+    const arrPtr = ex.pp_malloc(4 * 4);
+    new Int32Array(ex.memory.buffer, arrPtr, 4).set([400, -2147483648, 300, -300]);
+    ex.pp_inject_raw_pulses(arrPtr, 4, 433920000);
+    ex.pp_free(arrPtr);
+  }
+
+  ex.pp_vfs_clear_custom_keystore();
+  console.log("=== HARDENING E2E TESTS (JSON ESCAPE / CLAMP / EXACT-CAP RAW / INT32_MIN) PASSED! ===");
+}
+
 await runProtoSuite();
 await runBruteforceWorkerTests();
 const { durs1, durs2 } = await runFullAppE2E();
@@ -1055,3 +1154,4 @@ await runBruteforceCancelTests();
 await runBridgeAndRamKeystoreTests();
 await runWasm2JsFallbackTests();
 await runCustomPlainKeystoreStartMenuTests();
+await runHardeningE2ETests();

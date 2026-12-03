@@ -1,3 +1,5 @@
+#include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -800,5 +802,202 @@ int ts_test_emulate_protocol_name_bounds(char* err_buf, size_t err_cap) {
     }
     return 0;
 }
+
+static int s_rx_reentrant_calls = 0;
+static const SubGhzDevice* s_rx_reentrant_dev = NULL;
+
+static void ts_rx_stop_on_first_pulse_cb(bool level, uint32_t duration, void* context) {
+    (void)level;
+    (void)duration;
+    (void)context;
+    s_rx_reentrant_calls++;
+    subghz_devices_stop_async_rx(s_rx_reentrant_dev);
+}
+
+__attribute__((export_name("ts_test_shim_hardening")))
+int ts_test_shim_hardening(char* err_buf, size_t err_cap) {
+    pp_vfs_init();
+    if(err_buf && err_cap > 0U) err_buf[0] = '\0';
+
+    Storage* st = pp_vfs_get_storage();
+
+    /* 1. VFS open File* and storage_common_rename across g_nodes reallocations (64 -> 128 -> 256) */
+    File* open_f = storage_file_alloc(st);
+    if(!open_f ||
+       !storage_file_open(open_f, "/ext/test_uaf/open_handle.txt", FSAM_READ_WRITE, FSOM_CREATE_ALWAYS)) {
+        storage_file_free(open_f);
+        snprintf(err_buf, err_cap, "failed to open open_handle.txt");
+        return -1;
+    }
+    if(storage_file_write(open_f, "HEAD:", 5) != 5) {
+        storage_file_free(open_f);
+        snprintf(err_buf, err_cap, "failed initial write to open_handle.txt");
+        return -2;
+    }
+
+    char path_buf[128];
+    for(int i = 0; i < 140; i++) {
+        snprintf(path_buf, sizeof(path_buf), "/ext/test_uaf/dir_%03d/f_%03d.txt", i / 10, i);
+        const char* body = "x";
+        if(!pp_vfs_write_whole_file(path_buf, (const uint8_t*)body, 1)) {
+            storage_file_free(open_f);
+            snprintf(err_buf, err_cap, "failed creating VFS node %d", i);
+            return -3;
+        }
+    }
+
+    if(storage_file_write(open_f, "TAIL", 4) != 4) {
+        storage_file_free(open_f);
+        snprintf(err_buf, err_cap, "write to open File* after g_nodes realloc failed");
+        return -4;
+    }
+    storage_file_seek(open_f, 0, true);
+    char rd[16] = {0};
+    size_t got = storage_file_read(open_f, rd, sizeof(rd) - 1);
+    storage_file_free(open_f);
+    if(got != 9 || strcmp(rd, "HEAD:TAIL") != 0) {
+        snprintf(err_buf, err_cap, "open File* corrupted across realloc: got='%s' (%zu)", rd, got);
+        return -5;
+    }
+
+    /* Rename source into brand-new deep parent directories while crossing g_nodes realloc threshold */
+    const char* rename_payload = "ATOMIC_PAYLOAD_123";
+    if(!pp_vfs_write_whole_file(
+           "/ext/test_uaf/rename_src.txt", (const uint8_t*)rename_payload, strlen(rename_payload))) {
+        snprintf(err_buf, err_cap, "failed writing rename_src.txt");
+        return -6;
+    }
+    for(int i = 0; i < 120; i++) {
+        snprintf(path_buf, sizeof(path_buf), "/ext/test_uaf/pad_%03d.txt", i);
+        pp_vfs_write_whole_file(path_buf, (const uint8_t*)"p", 1);
+    }
+    FS_Error ren_err = storage_common_rename(
+        st,
+        "/ext/test_uaf/rename_src.txt",
+        "/ext/test_uaf/new_a/new_b/new_c/new_d/new_e/new_f/renamed.txt");
+    if(ren_err != FSE_OK) {
+        snprintf(err_buf, err_cap, "storage_common_rename failed (%d)", (int)ren_err);
+        return -7;
+    }
+    if(storage_common_exists(st, "/ext/test_uaf/rename_src.txt")) {
+        snprintf(err_buf, err_cap, "old rename path still exists");
+        return -8;
+    }
+    const uint8_t* rdata = NULL;
+    size_t rsz = 0;
+    if(!pp_vfs_read_whole_file(
+           "/ext/test_uaf/new_a/new_b/new_c/new_d/new_e/new_f/renamed.txt", &rdata, &rsz) ||
+       rsz != strlen(rename_payload) || memcmp(rdata, rename_payload, rsz) != 0) {
+        snprintf(err_buf, err_cap, "renamed file content mismatch");
+        return -9;
+    }
+
+    /* 2. Exact 256-byte (non-NUL-terminated cap) RAW file + INT32_MIN in SubGhzFileEncoderWorker */
+    const char* raw_tail = "RAW_Data: 500 -500 -2147483648 400";
+    char raw_exact[256];
+    const char* raw_hdr =
+        "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: 433920000\nProtocol: RAW\n# ";
+    size_t hdr_len = strlen(raw_hdr);
+    size_t tail_len = strlen(raw_tail);
+    size_t pad_len = sizeof(raw_exact) - hdr_len - 1U - tail_len;
+    memcpy(raw_exact, raw_hdr, hdr_len);
+    memset(raw_exact + hdr_len, '9', pad_len);
+    raw_exact[hdr_len + pad_len] = '\n';
+    memcpy(raw_exact + hdr_len + pad_len + 1U, raw_tail, tail_len);
+
+    if(!pp_vfs_write_whole_file(
+           "/ext/test_uaf/exact256_raw.sub", (const uint8_t*)raw_exact, sizeof(raw_exact))) {
+        snprintf(err_buf, err_cap, "failed writing exact256_raw.sub");
+        return -10;
+    }
+    SubGhzFileEncoderWorker* enc_w = subghz_file_encoder_worker_alloc();
+    if(!enc_w || !subghz_file_encoder_worker_start(enc_w, "/ext/test_uaf/exact256_raw.sub", NULL)) {
+        subghz_file_encoder_worker_free(enc_w);
+        snprintf(err_buf, err_cap, "subghz_file_encoder_worker_start failed on exact256_raw.sub");
+        return -11;
+    }
+    uint32_t expect_durs[4] = {500U, 500U, LevelDurationWait - 1U, 400U};
+    bool expect_lvls[4] = {true, false, false, true};
+    for(int i = 0; i < 4; i++) {
+        LevelDuration ld = subghz_file_encoder_worker_get_level_duration(enc_w);
+        if(level_duration_is_reset(ld) || level_duration_get_level(ld) != expect_lvls[i] ||
+           level_duration_get_duration(ld) != expect_durs[i]) {
+            subghz_file_encoder_worker_free(enc_w);
+            snprintf(
+                err_buf,
+                err_cap,
+                "RAW encoder pulse %d mismatch: lvl=%d dur=%lu",
+                i,
+                (int)level_duration_get_level(ld),
+                (unsigned long)level_duration_get_duration(ld));
+            return -12;
+        }
+    }
+    if(!level_duration_is_reset(subghz_file_encoder_worker_get_level_duration(enc_w))) {
+        subghz_file_encoder_worker_free(enc_w);
+        snprintf(err_buf, err_cap, "RAW encoder did not terminate cleanly after 4 pulses");
+        return -13;
+    }
+    subghz_file_encoder_worker_free(enc_w);
+
+    /* 3. pp_vrf_pump_rx re-entrancy when callback calls subghz_devices_stop_async_rx */
+    s_rx_reentrant_calls = 0;
+    s_rx_reentrant_dev = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
+    PpPulsePair q_pulses[4] = {{true, 300}, {false, 300}, {true, 300}, {false, 300}};
+    pp_vrf_enqueue_rx_pulses(q_pulses, 4, 433920000U);
+    subghz_devices_start_async_rx(s_rx_reentrant_dev, ts_rx_stop_on_first_pulse_cb, NULL);
+    pp_vrf_pump_rx(10);
+    pp_vrf_clear_rx_queue();
+    if(s_rx_reentrant_calls != 1) {
+        snprintf(err_buf, err_cap, "re-entrant RX stop fired %d times (expected 1)", s_rx_reentrant_calls);
+        return -14;
+    }
+
+    /* 4. libc hardening: fmt_float large values (no WASM MVP trap), strtod huge exp, strtoll LLONG_MIN, malloc wrap */
+    char fbuf[64];
+    snprintf(fbuf, sizeof(fbuf), "%.6f", 1e15);
+    if(strcmp(fbuf, "1000000000000000.000000") != 0) {
+        snprintf(err_buf, err_cap, "fmt_float 1e15 mismatch: '%s'", fbuf);
+        return -15;
+    }
+    snprintf(fbuf, sizeof(fbuf), "%.2f", 1e30);
+    if(strcmp(fbuf, "1.00e+30") != 0) {
+        snprintf(err_buf, err_cap, "fmt_float 1e30 mismatch: '%s'", fbuf);
+        return -16;
+    }
+    char* endp = NULL;
+    double big_d = strtod("1e999999999", &endp);
+    if(!isinf(big_d) || big_d <= 0.0) {
+        snprintf(err_buf, err_cap, "strtod 1e999999999 did not return +inf");
+        return -17;
+    }
+    double tiny_d = strtod("1e-999999999", &endp);
+    if(tiny_d != 0.0) {
+        snprintf(err_buf, err_cap, "strtod 1e-999999999 did not return 0.0");
+        return -18;
+    }
+    long long min_ll = strtoll("-9223372036854775808", &endp, 10);
+    if(min_ll != LLONG_MIN) {
+        snprintf(err_buf, err_cap, "strtoll LLONG_MIN mismatch");
+        return -19;
+    }
+    void* (*volatile raw_malloc)(size_t) = malloc;
+    void* wrap_p = raw_malloc((size_t)-4);
+    if(wrap_p != NULL) {
+        free(wrap_p);
+        snprintf(err_buf, err_cap, "malloc((size_t)-4) unexpectedly succeeded");
+        return -20;
+    }
+
+    /* Cleanup test directory & verify allocator integrity */
+    storage_simply_remove_recursive(st, "/ext/test_uaf");
+    int hc = pp_libc_heap_check();
+    if(hc != 0) {
+        snprintf(err_buf, err_cap, "heap corrupt after shim hardening tests (%d)", hc);
+        return -21;
+    }
+    return 0;
+}
+
 
 

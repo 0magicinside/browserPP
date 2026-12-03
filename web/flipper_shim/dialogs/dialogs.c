@@ -81,6 +81,7 @@ void dialog_message_free(DialogMessage* m) {
 static DialogMessage* dialog_message_clone(const DialogMessage* src) {
     if(!src) return NULL;
     DialogMessage* dst = dialog_message_alloc();
+    if(!dst) return NULL;
     *dst = *src;
     dst->header = src->header ? strdup(src->header) : NULL;
     dst->text = src->text ? strdup(src->text) : NULL;
@@ -207,6 +208,10 @@ static void fb_scan_dir(const char* highlight_name) {
     File* dir = storage_file_alloc(st);
     size_t cap = 16;
     g_fb_items = (BrowserItem*)calloc(cap, sizeof(BrowserItem));
+    if(!g_fb_items) {
+        storage_file_free(dir);
+        return;
+    }
 
     if(strcmp(g_fb_dir, "/") != 0 && strcmp(g_fb_dir, "/ext") != 0 &&
        strcmp(g_fb_dir, g_fb_base) != 0) {
@@ -224,10 +229,15 @@ static void fb_scan_dir(const char* highlight_name) {
             bool is_dir = file_info_is_dir(&fi);
             if(!is_dir && !ext_matches(name, g_fb_ext)) continue;
             if(g_fb_count >= cap) {
-                cap *= 2;
-                g_fb_items = (BrowserItem*)realloc(g_fb_items, cap * sizeof(BrowserItem));
+                size_t ncap = cap * 2;
+                BrowserItem* tmp = (BrowserItem*)realloc(g_fb_items, ncap * sizeof(BrowserItem));
+                if(!tmp) break;
+                g_fb_items = tmp;
+                cap = ncap;
             }
-            g_fb_items[g_fb_count].name = strdup(name);
+            char* dup = strdup(name);
+            if(!dup) break;
+            g_fb_items[g_fb_count].name = dup;
             g_fb_items[g_fb_count].is_dir = is_dir;
             g_fb_items[g_fb_count].is_parent = false;
             g_fb_count++;

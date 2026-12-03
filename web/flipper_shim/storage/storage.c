@@ -27,7 +27,7 @@ struct Storage {
 
 struct File {
     Storage* storage;
-    VfsNode* node;
+    int node_idx;
     size_t pos;
     FS_AccessMode access_mode;
     FS_Error error;
@@ -88,13 +88,24 @@ static void normalize_path(const char* in, char* out, size_t out_sz) {
     out[w] = '\0';
 }
 
-static VfsNode* find_node(const char* norm_path) {
+static int find_node_index(const char* norm_path) {
     for(size_t i = 0; i < g_nodes_count; i++) {
-        if(g_nodes[i].used && strcmp(g_nodes[i].path, norm_path) == 0) {
-            return &g_nodes[i];
+        if(g_nodes[i].used && g_nodes[i].path && strcmp(g_nodes[i].path, norm_path) == 0) {
+            return (int)i;
         }
     }
-    return NULL;
+    return -1;
+}
+
+static VfsNode* find_node(const char* norm_path) {
+    int idx = find_node_index(norm_path);
+    return (idx >= 0) ? &g_nodes[idx] : NULL;
+}
+
+static VfsNode* file_get_node(File* file) {
+    if(!file || file->node_idx < 0 || (size_t)file->node_idx >= g_nodes_count) return NULL;
+    VfsNode* n = &g_nodes[file->node_idx];
+    return n->used ? n : NULL;
 }
 
 static void mark_dirty_if_ext(const char* norm_path) {
@@ -103,37 +114,49 @@ static void mark_dirty_if_ext(const char* norm_path) {
     }
 }
 
-static VfsNode* create_node(const char* norm_path, bool is_dir, bool read_only) {
-    VfsNode* existing = find_node(norm_path);
-    if(existing) return existing;
+static int create_node_index(const char* norm_path, bool is_dir, bool read_only) {
+    int existing = find_node_index(norm_path);
+    if(existing >= 0) return existing;
+
+    char* path_dup = strdup(norm_path);
+    if(!path_dup) return -1;
 
     for(size_t i = 0; i < g_nodes_count; i++) {
         if(!g_nodes[i].used) {
             VfsNode* n = &g_nodes[i];
             memset(n, 0, sizeof(*n));
             n->used = true;
-            n->path = strdup(norm_path);
+            n->path = path_dup;
             n->is_dir = is_dir;
             n->read_only = read_only;
-            return n;
+            return (int)i;
         }
     }
 
     if(g_nodes_count >= g_nodes_cap) {
         size_t ncap = g_nodes_cap ? g_nodes_cap * 2 : 64;
         VfsNode* arr = (VfsNode*)realloc(g_nodes, ncap * sizeof(VfsNode));
-        if(!arr) return NULL;
+        if(!arr) {
+            free(path_dup);
+            return -1;
+        }
         g_nodes = arr;
         g_nodes_cap = ncap;
     }
 
-    VfsNode* n = &g_nodes[g_nodes_count++];
+    size_t idx = g_nodes_count++;
+    VfsNode* n = &g_nodes[idx];
     memset(n, 0, sizeof(*n));
     n->used = true;
-    n->path = strdup(norm_path);
+    n->path = path_dup;
     n->is_dir = is_dir;
     n->read_only = read_only;
-    return n;
+    return (int)idx;
+}
+
+static VfsNode* create_node(const char* norm_path, bool is_dir, bool read_only) {
+    int idx = create_node_index(norm_path, is_dir, read_only);
+    return (idx >= 0) ? &g_nodes[idx] : NULL;
 }
 
 static void ensure_parent_dirs(const char* norm_path, bool read_only) {
@@ -143,7 +166,7 @@ static void ensure_parent_dirs(const char* norm_path, bool read_only) {
     for(char* p = tmp + 1; *p; p++) {
         if(*p == '/') {
             *p = '\0';
-            create_node(tmp, true, read_only);
+            create_node_index(tmp, true, read_only);
             *p = '/';
         }
     }
@@ -192,7 +215,10 @@ void pp_vfs_clear_dirty(void) {
 File* storage_file_alloc(Storage* storage) {
     pp_vfs_init();
     File* f = (File*)calloc(1, sizeof(File));
-    if(f) f->storage = storage ? storage : &g_storage_singleton;
+    if(f) {
+        f->storage = storage ? storage : &g_storage_singleton;
+        f->node_idx = -1;
+    }
     return f;
 }
 
@@ -213,7 +239,8 @@ bool storage_file_open(
 
     char norm[512];
     normalize_path(path, norm, sizeof(norm));
-    VfsNode* n = find_node(norm);
+    int idx = find_node_index(norm);
+    VfsNode* n = (idx >= 0) ? &g_nodes[idx] : NULL;
 
     if(n && n->is_dir) {
         file->error = FSE_INVALID_NAME;
@@ -233,7 +260,8 @@ bool storage_file_open(
             return false;
         }
         ensure_parent_dirs(norm, false);
-        n = create_node(norm, false, false);
+        idx = create_node_index(norm, false, false);
+        n = (idx >= 0) ? &g_nodes[idx] : NULL;
         mark_dirty_if_ext(norm);
     } else if(open_mode == FSOM_CREATE_ALWAYS) {
         if(n && n->read_only) {
@@ -242,7 +270,8 @@ bool storage_file_open(
         }
         if(!n) {
             ensure_parent_dirs(norm, false);
-            n = create_node(norm, false, false);
+            idx = create_node_index(norm, false, false);
+            n = (idx >= 0) ? &g_nodes[idx] : NULL;
         }
         if(n) {
             n->size = 0;
@@ -251,12 +280,13 @@ bool storage_file_open(
     } else if(open_mode == FSOM_OPEN_ALWAYS || open_mode == FSOM_OPEN_APPEND) {
         if(!n) {
             ensure_parent_dirs(norm, false);
-            n = create_node(norm, false, false);
+            idx = create_node_index(norm, false, false);
+            n = (idx >= 0) ? &g_nodes[idx] : NULL;
             mark_dirty_if_ext(norm);
         }
     }
 
-    if(!n) {
+    if(idx < 0 || !n) {
         file->error = FSE_INTERNAL;
         return false;
     }
@@ -265,7 +295,7 @@ bool storage_file_open(
         return false;
     }
 
-    file->node = n;
+    file->node_idx = idx;
     file->access_mode = access_mode;
     file->pos = (open_mode == FSOM_OPEN_APPEND) ? n->size : 0;
     file->is_open = true;
@@ -280,7 +310,7 @@ bool storage_file_close(File* file) {
         free(file->dir_prefix);
         file->dir_prefix = NULL;
     }
-    file->node = NULL;
+    file->node_idx = -1;
     file->pos = 0;
     file->is_open = false;
     file->is_dir_handle = false;
@@ -292,8 +322,9 @@ bool storage_opened(File* file) {
 }
 
 size_t storage_file_read(File* file, void* buff, size_t bytes_to_read) {
-    if(!file || !file->is_open || file->is_dir_handle || !file->node || !buff) return 0;
-    VfsNode* n = file->node;
+    if(!file || !file->is_open || file->is_dir_handle || !buff) return 0;
+    VfsNode* n = file_get_node(file);
+    if(!n) return 0;
     if(file->pos >= n->size) return 0;
     size_t avail = n->size - file->pos;
     size_t nread = bytes_to_read < avail ? bytes_to_read : avail;
@@ -307,12 +338,13 @@ size_t storage_file_read(File* file, void* buff, size_t bytes_to_read) {
 }
 
 size_t storage_file_write(File* file, const void* buff, size_t bytes_to_write) {
-    if(!file || !file->is_open || file->is_dir_handle || !file->node || !buff) return 0;
-    if(!(file->access_mode & FSAM_WRITE) || file->node->read_only) {
+    if(!file || !file->is_open || file->is_dir_handle || !buff) return 0;
+    VfsNode* n = file_get_node(file);
+    if(!n) return 0;
+    if(!(file->access_mode & FSAM_WRITE) || n->read_only) {
         file->error = FSE_DENIED;
         return 0;
     }
-    VfsNode* n = file->node;
     size_t end_pos = file->pos + bytes_to_write;
     if(end_pos > n->cap) {
         size_t ncap = n->cap ? n->cap * 2 : 256;
@@ -331,10 +363,12 @@ size_t storage_file_write(File* file, const void* buff, size_t bytes_to_write) {
 }
 
 bool storage_file_seek(File* file, uint32_t offset, bool from_start) {
-    if(!file || !file->is_open || file->is_dir_handle || !file->node) return false;
+    if(!file || !file->is_open || file->is_dir_handle) return false;
+    VfsNode* n = file_get_node(file);
+    if(!n) return false;
     size_t base = from_start ? 0 : file->pos;
     size_t npos = base + (size_t)offset;
-    if(npos > file->node->size) npos = file->node->size;
+    if(npos > n->size) npos = n->size;
     file->pos = npos;
     return true;
 }
@@ -345,19 +379,25 @@ uint64_t storage_file_tell(File* file) {
 }
 
 uint64_t storage_file_size(File* file) {
-    if(!file || !file->is_open || !file->node) return 0;
-    return (uint64_t)file->node->size;
+    if(!file || !file->is_open) return 0;
+    VfsNode* n = file_get_node(file);
+    if(!n) return 0;
+    return (uint64_t)n->size;
 }
 
 bool storage_file_eof(File* file) {
-    if(!file || !file->is_open || !file->node) return true;
-    return file->pos >= file->node->size;
+    if(!file || !file->is_open) return true;
+    VfsNode* n = file_get_node(file);
+    if(!n) return true;
+    return file->pos >= n->size;
 }
 
 bool storage_file_truncate(File* file) {
-    if(!file || !file->is_open || !file->node || file->node->read_only) return false;
-    file->node->size = file->pos;
-    mark_dirty_if_ext(file->node->path);
+    if(!file || !file->is_open) return false;
+    VfsNode* n = file_get_node(file);
+    if(!n || n->read_only) return false;
+    n->size = file->pos;
+    mark_dirty_if_ext(n->path);
     return true;
 }
 
@@ -491,22 +531,27 @@ FS_Error storage_common_rename(Storage* storage, const char* old_path, const cha
     normalize_path(old_path, n_old, sizeof(n_old));
     normalize_path(new_path, n_new, sizeof(n_new));
 
-    VfsNode* src = find_node(n_old);
-    if(!src) return FSE_NOT_EXIST;
-    if(src->read_only) return FSE_DENIED;
+    int src_idx = find_node_index(n_old);
+    if(src_idx < 0) return FSE_NOT_EXIST;
+    if(g_nodes[src_idx].read_only) return FSE_DENIED;
     if(strcmp(n_old, n_new) == 0) return FSE_OK;
 
-    VfsNode* dst = find_node(n_new);
-    if(dst) {
-        if(dst->read_only) return FSE_DENIED;
-        free(dst->path);
-        free(dst->rw_data);
-        memset(dst, 0, sizeof(*dst));
+    int dst_idx = find_node_index(n_new);
+    if(dst_idx >= 0) {
+        if(g_nodes[dst_idx].read_only) return FSE_DENIED;
+        free(g_nodes[dst_idx].path);
+        free(g_nodes[dst_idx].rw_data);
+        memset(&g_nodes[dst_idx], 0, sizeof(VfsNode));
     }
 
+    char* new_path_dup = strdup(n_new);
+    if(!new_path_dup) return FSE_INTERNAL;
+
     ensure_parent_dirs(n_new, false);
+    /* Re-index g_nodes[src_idx] after ensure_parent_dirs, which may realloc g_nodes */
+    VfsNode* src = &g_nodes[src_idx];
     free(src->path);
-    src->path = strdup(n_new);
+    src->path = new_path_dup;
     mark_dirty_if_ext(n_old);
     mark_dirty_if_ext(n_new);
     return FSE_OK;
@@ -585,6 +630,45 @@ bool pp_vfs_write_whole_file(const char* path, const uint8_t* data, size_t size)
     return ok;
 }
 
+static bool vfs_json_escape_str(const char* src, char* dst, size_t dst_cap) {
+    if(!dst || dst_cap == 0) return false;
+    if(!src) {
+        dst[0] = '\0';
+        return true;
+    }
+    static const char hex[] = "0123456789abcdef";
+    size_t w = 0;
+    for(const unsigned char* p = (const unsigned char*)src; *p; p++) {
+        unsigned char c = *p;
+        if(c == '"' || c == '\\') {
+            if(w + 2 >= dst_cap) return false;
+            dst[w++] = '\\';
+            dst[w++] = (char)c;
+        } else if(c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
+            if(w + 2 >= dst_cap) return false;
+            dst[w++] = '\\';
+            dst[w++] = (c == '\b') ? 'b' :
+                       (c == '\f') ? 'f' :
+                       (c == '\n') ? 'n' :
+                       (c == '\r') ? 'r' :
+                                     't';
+        } else if(c < 0x20U) {
+            if(w + 6 >= dst_cap) return false;
+            dst[w++] = '\\';
+            dst[w++] = 'u';
+            dst[w++] = '0';
+            dst[w++] = '0';
+            dst[w++] = hex[(c >> 4) & 0x0FU];
+            dst[w++] = hex[c & 0x0FU];
+        } else {
+            if(w + 1 >= dst_cap) return false;
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+    return true;
+}
+
 size_t pp_vfs_list_json(const char* prefix, char* out_buf, size_t out_cap) {
     pp_vfs_init();
     if(!out_buf || out_cap < 4) return 0;
@@ -593,33 +677,36 @@ size_t pp_vfs_list_json(const char* prefix, char* out_buf, size_t out_cap) {
     size_t plen = strlen(norm_pref);
 
     size_t pos = 0;
-    pos += (size_t)snprintf(out_buf + pos, out_cap - pos, "[");
+    out_buf[pos++] = '[';
     bool first = true;
     for(size_t i = 0; i < g_nodes_count; i++) {
         VfsNode* n = &g_nodes[i];
-        if(!n->used) continue;
+        if(!n->used || !n->path) continue;
         if(plen > 0 && strcmp(norm_pref, "/") != 0) {
             if(strcmp(n->path, norm_pref) != 0 &&
                !(strncmp(n->path, norm_pref, plen) == 0 && n->path[plen] == '/')) {
                 continue;
             }
         }
-        char entry[640];
+        char esc_path[1024];
+        if(!vfs_json_escape_str(n->path, esc_path, sizeof(esc_path))) continue;
+        char entry[1152];
         int elen = snprintf(
             entry,
             sizeof(entry),
             "%s{\"path\":\"%s\",\"dir\":%s,\"ro\":%s,\"size\":%zu}",
             first ? "" : ",",
-            n->path,
+            esc_path,
             n->is_dir ? "true" : "false",
             n->read_only ? "true" : "false",
             n->size);
-        if(elen > 0 && pos + (size_t)elen + 2 < out_cap) {
+        if(elen > 0 && (size_t)elen < sizeof(entry) && pos + (size_t)elen + 2 <= out_cap) {
             memcpy(out_buf + pos, entry, (size_t)elen);
             pos += (size_t)elen;
             first = false;
         }
     }
-    pos += (size_t)snprintf(out_buf + pos, out_cap - pos, "]");
+    out_buf[pos++] = ']';
+    out_buf[pos] = '\0';
     return pos;
 }

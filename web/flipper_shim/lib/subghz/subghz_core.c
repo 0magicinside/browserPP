@@ -627,14 +627,16 @@ bool subghz_keystore_raw_get_data(
         uint32_t enc = 0;
         size_t body_off = 0;
         if(parse_keystore_header(raw, sz, &enc, &body_off) && enc == 0) {
-            if(body_off + offset + data_size > sz) return false;
+            if(body_off > sz || offset > sz - body_off || data_size > sz - body_off - offset) {
+                return false;
+            }
             memcpy(data, raw + body_off + offset, data_size);
             return true;
         }
     }
 
     if(g_ram_vag_len > 0 && strstr(file_name, "vag") != NULL) {
-        if(offset + data_size > g_ram_vag_len) return false;
+        if(offset > g_ram_vag_len || data_size > g_ram_vag_len - offset) return false;
         memcpy(data, g_ram_vag_bytes + offset, data_size);
         return true;
     }
@@ -973,6 +975,38 @@ void subghz_file_encoder_worker_free(SubGhzFileEncoderWorker* instance) {
     free(instance);
 }
 
+static bool vrf_parse_bounded_i32(
+    const char* vp,
+    const char* vend,
+    int32_t* out_val,
+    const char** out_next) {
+    const char* p = vp;
+    bool neg = false;
+    if(p < vend && (*p == '-' || *p == '+')) {
+        neg = (*p == '-');
+        p++;
+    }
+    if(p >= vend || *p < '0' || *p > '9') return false;
+    uint64_t acc = 0;
+    const uint64_t limit = neg ? ((uint64_t)INT32_MAX + 1ULL) : (uint64_t)INT32_MAX;
+    while(p < vend && *p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if(acc > (limit - digit) / 10ULL) {
+            acc = limit;
+        } else {
+            acc = acc * 10ULL + digit;
+        }
+        p++;
+    }
+    if(neg) {
+        *out_val = (acc >= (uint64_t)INT32_MAX + 1ULL) ? INT32_MIN : -(int32_t)acc;
+    } else {
+        *out_val = (acc >= (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)acc;
+    }
+    *out_next = p;
+    return true;
+}
+
 bool subghz_file_encoder_worker_start(
     SubGhzFileEncoderWorker* instance,
     const char* file_path,
@@ -991,6 +1025,7 @@ bool subghz_file_encoder_worker_start(
     /* Parse all RAW_Data integer pairs */
     size_t cap = 512;
     instance->pulses = (PpPulsePair*)malloc(cap * sizeof(PpPulsePair));
+    if(!instance->pulses) return false;
     const char* p = (const char*)raw;
     const char* end = p + sz;
     while(p < end) {
@@ -1000,25 +1035,36 @@ bool subghz_file_encoder_worker_start(
             const char* vp = p + 9;
             const char* vend = p + llen;
             while(vp < vend) {
-                while(vp < vend && (*vp == ' ' || *vp == '\t')) vp++;
+                while(vp < vend && (*vp == ' ' || *vp == '\t' || *vp == '\r')) vp++;
                 if(vp >= vend) break;
-                char* endp = NULL;
-                long dur = strtol(vp, &endp, 10);
-                if(endp == vp) break;
+                int32_t dur = 0;
+                const char* endp = NULL;
+                if(!vrf_parse_bounded_i32(vp, vend, &dur, &endp)) break;
                 vp = endp;
                 if(dur == 0) continue;
                 if(instance->count >= cap) {
-                    cap *= 2;
-                    instance->pulses = (PpPulsePair*)realloc(instance->pulses, cap * sizeof(PpPulsePair));
+                    size_t ncap = cap * 2;
+                    PpPulsePair* np =
+                        (PpPulsePair*)realloc(instance->pulses, ncap * sizeof(PpPulsePair));
+                    if(!np) {
+                        free(instance->pulses);
+                        instance->pulses = NULL;
+                        instance->count = 0;
+                        return false;
+                    }
+                    instance->pulses = np;
+                    cap = ncap;
                 }
                 instance->pulses[instance->count].level = (dur > 0);
-                instance->pulses[instance->count].duration_us = (uint32_t)(dur < 0 ? -dur : dur);
+                uint32_t abs_dur = (uint32_t)(dur < 0 ? -(int64_t)dur : (int64_t)dur);
+                if(abs_dur >= LevelDurationWait) abs_dur = LevelDurationWait - 1U;
+                instance->pulses[instance->count].duration_us = abs_dur;
                 instance->count++;
             }
         }
         p = nl ? (nl + 1) : end;
     }
-    instance->running = true;
+    instance->running = (instance->count > 0);
     return instance->count > 0;
 }
 
@@ -1430,7 +1476,7 @@ void pp_vrf_pump_rx(size_t max_pulses_per_tick) {
     if(pp_host_should_pause_rx()) return;
 
     size_t sent = 0;
-    while(g_rx_q_head < g_rx_q_tail && sent < max_pulses_per_tick) {
+    while(g_rx_active && g_rx_cb && g_rx_q_head < g_rx_q_tail && sent < max_pulses_per_tick) {
         if(pp_host_should_pause_rx()) break;
         PpPulsePair p = g_rx_queue[g_rx_q_head++];
         g_rx_cb(p.level, p.duration_us, g_rx_ctx);

@@ -237,23 +237,28 @@ function asmFunc(imports) {
    $1 = 263312;
    HEAP32[268] = $1;
   }
-  $3 = $0 ? $0 + 15 & -16 : 16;
-  $0 = HEAP32[265];
   __inlined_func$malloc$6 : {
+   if ($0 >>> 0 >= 4294967248) {
+    HEAP32[264] = 12;
+    $0 = 0;
+    break __inlined_func$malloc$6;
+   }
+   $3 = $0 ? $0 + 15 & -16 : 16;
+   $0 = HEAP32[265];
    if ($0) {
     while (1) {
-     block2 : {
+     block3 : {
       if (!HEAP32[$0 + 4 >> 2]) {
-       break block2
+       break block3
       }
       $2 = HEAP32[$0 + 8 >> 2];
       if ($3 >>> 0 > $2 >>> 0) {
-       break block2
+       break block3
       }
-      block4 : {
+      block5 : {
        if ($2 >>> 0 < $3 + 48 >>> 0) {
         $3 = $2;
-        break block4;
+        break block5;
        }
        $1 = $0 + $3 | 0;
        HEAP32[$1 + 44 >> 2] = $0;
@@ -279,26 +284,32 @@ function asmFunc(imports) {
      break;
     }
    }
-   block9 : {
-    block7 : {
-     block5 : {
+   block12 : {
+    block9 : {
+     block6 : {
       $0 = HEAP32[267];
       if (!$0) {
-       break block5
+       break block6
       }
       if (!HEAP32[$0 + 4 >> 2]) {
-       break block5
+       break block6
       }
       $2 = HEAP32[$0 + 8 >> 2];
       if (($1 | 0) != (($2 + $0 | 0) + 32 | 0)) {
-       break block5
+       break block6
       }
-      $2 = ($3 - $2 | 0) + $1 | 0;
+      $2 = $3 - $2 | 0;
+      if ($2 >>> 0 > ($1 ^ -1) >>> 0) {
+       HEAP32[264] = 12;
+       $0 = 0;
+       break __inlined_func$malloc$6;
+      }
+      $2 = $1 + $2 | 0;
       $1 = __wasm_memory_size() << 16;
       if ($2 >>> 0 > $1 >>> 0) {
        $0 = ($2 - $1 | 0) + 65535 | 0;
        if ((__wasm_memory_grow(($0 >>> 0 < 65536 ? 1 : $0 >>> 16 | 0) | 0) | 0) == -1) {
-        break block7
+        break block9
        }
        $0 = HEAP32[267];
       }
@@ -309,13 +320,18 @@ function asmFunc(imports) {
       $0 = $0 + 32 | 0;
       break __inlined_func$malloc$6;
      }
+     if (-33 - $3 >>> 0 < $1 >>> 0) {
+      HEAP32[264] = 12;
+      $0 = 0;
+      break __inlined_func$malloc$6;
+     }
      $4 = $3 + 32 | 0;
      $2 = $1 + $4 | 0;
      $5 = __wasm_memory_size() << 16;
      if ($2 >>> 0 > $5 >>> 0) {
       $0 = ($2 - $5 | 0) + 65535 | 0;
       if ((__wasm_memory_grow(($0 >>> 0 < 65536 ? 1 : $0 >>> 16 | 0) | 0) | 0) == -1) {
-       break block9
+       break block12
       }
       $0 = HEAP32[267];
      }

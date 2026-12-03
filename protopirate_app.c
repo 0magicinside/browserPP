@@ -365,8 +365,13 @@ int32_t protopirate_app(char* p) {
     // Handle Command line PSF that may have been passed to us
     bool load_saved = (p && strlen(p));
     if(load_saved) {
-        protopirate_app->loaded_file_path = malloc(strlen(p) + 1);
-        snprintf(protopirate_app->loaded_file_path, strlen(p) + 1, p);
+        size_t plen = strlen(p) + 1;
+        protopirate_app->loaded_file_path = malloc(plen);
+        if(protopirate_app->loaded_file_path) {
+            snprintf(protopirate_app->loaded_file_path, plen, "%s", p);
+        } else {
+            load_saved = false;
+        }
     }
 
 //We now jump straight to emulate scene from Browser.

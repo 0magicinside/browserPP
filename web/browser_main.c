@@ -488,6 +488,42 @@ void pp_inject_carrier_export(uint32_t freq_hz, float rssi_dbm, int active) {
     pp_vcc1101.injected_active = (active != 0);
 }
 
+static inline uint32_t abs_i32_to_u32(int32_t d) {
+    return d < 0 ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
+}
+
+static bool parse_bounded_i32(
+    const char* vp,
+    const char* vend,
+    int32_t* out_val,
+    const char** out_next) {
+    const char* p = vp;
+    bool neg = false;
+    if(p < vend && (*p == '-' || *p == '+')) {
+        neg = (*p == '-');
+        p++;
+    }
+    if(p >= vend || *p < '0' || *p > '9') return false;
+    uint64_t acc = 0;
+    const uint64_t limit = neg ? ((uint64_t)INT32_MAX + 1ULL) : (uint64_t)INT32_MAX;
+    while(p < vend && *p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if(acc > (limit - digit) / 10ULL) {
+            acc = limit;
+        } else {
+            acc = acc * 10ULL + digit;
+        }
+        p++;
+    }
+    if(neg) {
+        *out_val = (acc >= (uint64_t)INT32_MAX + 1ULL) ? INT32_MIN : -(int32_t)acc;
+    } else {
+        *out_val = (acc >= (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)acc;
+    }
+    *out_next = p;
+    return true;
+}
+
 __attribute__((export_name("pp_inject_raw_pulses")))
 void pp_inject_raw_pulses_export(const int32_t* raw_durs, size_t count, uint32_t freq_hz) {
     if(!raw_durs || count == 0) return;
@@ -498,7 +534,7 @@ void pp_inject_raw_pulses_export(const int32_t* raw_durs, size_t count, uint32_t
         int32_t d = raw_durs[i];
         if(d == 0) continue;
         bool lvl = (d > 0);
-        uint32_t dur = (uint32_t)(d < 0 ? -d : d);
+        uint32_t dur = abs_i32_to_u32(d);
         if(valid > 0 && pairs[valid - 1].level == lvl) {
             pairs[valid - 1].duration_us += dur;
         } else {
@@ -524,7 +560,7 @@ size_t pp_stream_raw_pulses_export(const int32_t* raw_durs, size_t count, uint32
         int32_t d = raw_durs[i];
         if(d == 0) continue;
         bool lvl = (d > 0);
-        uint32_t dur = (uint32_t)(d < 0 ? -d : d);
+        uint32_t dur = abs_i32_to_u32(d);
         if(valid > 0 && pairs[valid - 1].level == lvl) {
             pairs[valid - 1].duration_us += dur;
         } else {
@@ -565,31 +601,37 @@ int pp_inject_sub_file_export(const char* vfs_path) {
         size_t cap = 1024;
         size_t cnt = 0;
         PpPulsePair* pairs = (PpPulsePair*)malloc(cap * sizeof(PpPulsePair));
+        bool oom = (pairs == NULL);
         const char* p = (const char*)raw;
         const char* end = p + sz;
-        while(p < end && pairs) {
+        while(p < end && !oom) {
             const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
             size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
             if(llen > 9 && strncmp(p, "RAW_Data:", 9) == 0) {
                 const char* vp = p + 9;
                 const char* vend = p + llen;
                 while(vp < vend) {
-                    while(vp < vend && (*vp == ' ' || *vp == '\t')) vp++;
+                    while(vp < vend && (*vp == ' ' || *vp == '\t' || *vp == '\r')) vp++;
                     if(vp >= vend) break;
-                    char* endp = NULL;
-                    long d = strtol(vp, &endp, 10);
-                    if(endp == vp) break;
+                    int32_t d = 0;
+                    const char* endp = NULL;
+                    if(!parse_bounded_i32(vp, vend, &d, &endp)) break;
                     vp = endp;
                     if(d == 0) continue;
                     bool lvl = (d > 0);
-                    uint32_t dur = (uint32_t)(d < 0 ? -d : d);
+                    uint32_t dur = abs_i32_to_u32(d);
                     if(cnt > 0 && pairs[cnt - 1].level == lvl) {
                         pairs[cnt - 1].duration_us += dur;
                     } else {
                         if(cnt >= cap) {
-                            cap *= 2;
-                            pairs = (PpPulsePair*)realloc(pairs, cap * sizeof(PpPulsePair));
-                            if(!pairs) break;
+                            size_t ncap = cap * 2;
+                            PpPulsePair* np = (PpPulsePair*)realloc(pairs, ncap * sizeof(PpPulsePair));
+                            if(!np) {
+                                oom = true;
+                                break;
+                            }
+                            pairs = np;
+                            cap = ncap;
                         }
                         pairs[cnt].level = lvl;
                         pairs[cnt].duration_us = dur;
@@ -600,7 +642,7 @@ int pp_inject_sub_file_export(const char* vfs_path) {
             p = nl ? (nl + 1) : end;
         }
         int ok = 0;
-        if(pairs && cnt > 0) {
+        if(!oom && pairs && cnt > 0) {
             pp_vrf_enqueue_rx_pulses(pairs, cnt, freq);
             pp_host_log(FuriLogLevelInfo, "VRF", "Injected RAW .sub file into CC1101 RX");
             ok = (int)cnt;
@@ -641,7 +683,8 @@ int pp_inject_sub_file_export(const char* vfs_path) {
                     size_t cap = 2048;
                     size_t cnt = 0;
                     PpPulsePair* pairs = (PpPulsePair*)malloc(cap * sizeof(PpPulsePair));
-                    while(pairs && cnt < 8192) {
+                    bool oom = (pairs == NULL);
+                    while(!oom && cnt < 8192) {
                         LevelDuration ld = subghz_transmitter_yield(tx);
                         if(level_duration_is_reset(ld)) break;
                         if(level_duration_is_wait(ld)) continue;
@@ -652,16 +695,22 @@ int pp_inject_sub_file_export(const char* vfs_path) {
                             pairs[cnt - 1].duration_us += dur;
                         } else {
                             if(cnt >= cap) {
-                                cap *= 2;
-                                pairs = (PpPulsePair*)realloc(pairs, cap * sizeof(PpPulsePair));
-                                if(!pairs) break;
+                                size_t ncap = cap * 2;
+                                PpPulsePair* np =
+                                    (PpPulsePair*)realloc(pairs, ncap * sizeof(PpPulsePair));
+                                if(!np) {
+                                    oom = true;
+                                    break;
+                                }
+                                pairs = np;
+                                cap = ncap;
                             }
                             pairs[cnt].level = lvl;
                             pairs[cnt].duration_us = dur;
                             cnt++;
                         }
                     }
-                    if(pairs && cnt > 0) {
+                    if(!oom && pairs && cnt > 0) {
                         pp_vrf_enqueue_rx_pulses(pairs, cnt, freq);
                         encoded_cnt = (int)cnt;
                         pp_host_log(
@@ -789,11 +838,55 @@ void pp_bf_cancel_export(uint32_t job_id) {
 
 /* ---------------- Status Telemetry Export ---------------- */
 
+static void json_escape_str(const char* src, char* dst, size_t dst_cap) {
+    if(!dst || dst_cap == 0) return;
+    if(!src) {
+        dst[0] = '\0';
+        return;
+    }
+    static const char hex[] = "0123456789abcdef";
+    size_t w = 0;
+    for(const unsigned char* p = (const unsigned char*)src; *p; p++) {
+        unsigned char c = *p;
+        if(c == '"' || c == '\\') {
+            if(w + 2 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = (char)c;
+        } else if(c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
+            if(w + 2 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = (c == '\b') ? 'b' :
+                       (c == '\f') ? 'f' :
+                       (c == '\n') ? 'n' :
+                       (c == '\r') ? 'r' :
+                                     't';
+        } else if(c < 0x20U) {
+            if(w + 6 >= dst_cap) break;
+            dst[w++] = '\\';
+            dst[w++] = 'u';
+            dst[w++] = '0';
+            dst[w++] = '0';
+            dst[w++] = hex[(c >> 4) & 0x0FU];
+            dst[w++] = hex[c & 0x0FU];
+        } else {
+            if(w + 1 >= dst_cap) break;
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+}
+
+static size_t clamp_snprintf_len(int n, size_t cap) {
+    if(n <= 0 || cap == 0) return 0;
+    return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
 __attribute__((export_name("pp_get_radio_status_json")))
 size_t pp_get_radio_status_json_export(char* out_buf, size_t out_cap) {
     if(!out_buf || out_cap < 8) return 0;
     if(!g_app) {
-        return (size_t)snprintf(out_buf, out_cap, "{\"ready\":false}");
+        int n = snprintf(out_buf, out_cap, "{\"ready\":false}");
+        return clamp_snprintf_len(n, out_cap);
     }
 
     uint32_t freq = 433920000U;
@@ -828,7 +921,16 @@ size_t pp_get_radio_status_json_export(char* out_buf, size_t out_cap) {
     int vag_keys = protopirate_vag_get_loaded_count();
     const char* ks_source = ks.source[0] ? ks.source : "none";
 
-    return (size_t)snprintf(
+    char esc_preset[128];
+    char esc_tx_preset[128];
+    char esc_ks_path[256];
+    char esc_ks_source[64];
+    json_escape_str(preset_name, esc_preset, sizeof(esc_preset));
+    json_escape_str(pp_vrf_get_tx_preset_name(), esc_tx_preset, sizeof(esc_tx_preset));
+    json_escape_str(ks.last_path, esc_ks_path, sizeof(esc_ks_path));
+    json_escape_str(ks_source, esc_ks_source, sizeof(esc_ks_source));
+
+    int n = snprintf(
         out_buf,
         out_cap,
         "{\"ready\":true,\"frequency\":%lu,\"preset\":\"%s\",\"preset_bytes\":%zu,\"hopping\":%s,"
@@ -837,7 +939,7 @@ size_t pp_get_radio_status_json_export(char* out_buf, size_t out_cap) {
         "\"tx_preset\":\"%s\",\"keystore_keys\":%zu,\"vag_keys\":%d,\"keystore_hw_encrypted\":%s,"
         "\"keystore_path\":\"%s\",\"keystore_source\":\"%s\",\"heap_free\":%zu}",
         (unsigned long)freq,
-        preset_name,
+        esc_preset,
         preset_bytes,
         hopping ? "true" : "false",
         rx_active ? "true" : "false",
@@ -848,11 +950,12 @@ size_t pp_get_radio_status_json_export(char* out_buf, size_t out_cap) {
         (unsigned long)pp_vrf_get_tx_generation(),
         pp_vrf_get_tx_pulse_count(),
         (unsigned long)pp_vrf_get_tx_frequency(),
-        pp_vrf_get_tx_preset_name(),
+        esc_tx_preset,
         ks.loaded_keys_count,
         vag_keys,
         ks.saw_hardware_encrypted_file ? "true" : "false",
-        ks.last_path,
-        ks_source,
+        esc_ks_path,
+        esc_ks_source,
         memmgr_get_free_heap());
+    return clamp_snprintf_len(n, out_cap);
 }

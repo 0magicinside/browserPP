@@ -1825,6 +1825,9 @@ class ProtoPiratesHost {
     document.getElementById("btn-reset-app").addEventListener("click", () => {
       this.stopActiveBfWorker("Idle", "No active bruteforce job.", false);
       this.lastTxGen = -1;
+      if (this.serialPulsePtr && this.ex && this.ex.pp_free) {
+        this.ex.pp_free(this.serialPulsePtr);
+      }
       this.serialPulsePtr = 0;
       this.serialPulseCapInts = 0;
       this.ex.pp_init(Math.floor(performance.now()), Date.now());
@@ -2254,6 +2257,9 @@ class ProtoPiratesHost {
       await idbReplaceAll(this.db, []);
       this.ex.pp_init(Math.floor(performance.now()), Date.now());
       this.lastTxGen = -1;
+      if (this.serialPulsePtr && this.ex && this.ex.pp_free) {
+        this.ex.pp_free(this.serialPulsePtr);
+      }
       this.serialPulsePtr = 0;
       this.serialPulseCapInts = 0;
       this.refreshVfsList();

@@ -139,7 +139,11 @@ FuriString* furi_string_alloc(void) {
     s->cap = 32;
     s->size = 0;
     s->data = (char*)malloc(s->cap);
-    if(s->data) s->data[0] = '\0';
+    if(!s->data) {
+        free(s);
+        return NULL;
+    }
+    s->data[0] = '\0';
     return s;
 }
 
@@ -298,8 +302,9 @@ int furi_string_vprintf(FuriString* str, const char* format, va_list args) {
     va_end(ap1);
     if(n < 0) return n;
     fstr_grow(str, (size_t)n);
+    if(!str->data || str->cap == 0) return -1;
     vsnprintf(str->data, str->cap, format, args);
-    str->size = (size_t)n;
+    str->size = ((size_t)n < str->cap) ? (size_t)n : (str->cap - 1U);
     return n;
 }
 
@@ -320,8 +325,11 @@ int furi_string_cat_vprintf(FuriString* str, const char* format, va_list args) {
     if(n < 0) return n;
     size_t old_len = str->size;
     fstr_grow(str, old_len + (size_t)n);
-    vsnprintf(str->data + old_len, str->cap - old_len, format, args);
-    str->size = old_len + (size_t)n;
+    if(!str->data || str->cap <= old_len) return -1;
+    size_t avail = str->cap - old_len;
+    vsnprintf(str->data + old_len, avail, format, args);
+    size_t written = ((size_t)n < avail) ? (size_t)n : (avail - 1U);
+    str->size = old_len + written;
     return n;
 }
 
