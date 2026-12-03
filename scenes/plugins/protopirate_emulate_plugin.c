@@ -962,7 +962,7 @@ static void emulate_draw_callback(Canvas* canvas, void* model) {
     canvas_draw_rbox(
         canvas, 127 - width_button, 46 - (height_button / 2), width_button, height_button, 3);
     canvas_invert_color(canvas);
-    canvas_draw_str_aligned(canvas, 127 - (width_button / 2), 50, AlignCenter, AlignBottom, "XXX");
+    canvas_draw_str_aligned(canvas, 127 - (width_button / 2), 50, AlignCenter, AlignBottom, "AUX");
     canvas_invert_color(canvas);
 
     canvas_draw_rbox(

@@ -53,20 +53,24 @@ MAIN_DEFINES = [
 ]
 
 
+def sorted_rel(paths):
+    return sorted(paths, key=lambda p: os.path.relpath(p, ROOT_DIR).replace("\\", "/"))
+
+
 def gather_main_sources():
     srcs = []
     # Root app files
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "protopirate_*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "protopirate_*.c"))))
     # Helpers (including RemoteAnalyzer)
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "helpers", "*.c"))))
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "helpers", "RemoteAnalyzer", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "helpers", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "helpers", "RemoteAnalyzer", "*.c"))))
     # Views
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "views", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "views", "*.c"))))
     # Scenes + Scene Plugins
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "scenes", "*.c"))))
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "scenes", "plugins", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "scenes", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "scenes", "plugins", "*.c"))))
     # Protocols (all compiled once with both decoder + encoder) + 5 RX registries
-    srcs.extend(sorted(glob.glob(os.path.join(ROOT_DIR, "protocols", "*.c"))))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(ROOT_DIR, "protocols", "*.c"))))
     for rx_plug in [
         "protopirate_am_plugin.c",
         "protopirate_am_vag_plugin.c",
@@ -78,7 +82,7 @@ def gather_main_sources():
     # Generated icons, assets, and shim
     srcs.append(os.path.join(WEB_DIR, "gen_icons", "icons_data.c"))
     srcs.append(os.path.join(WEB_DIR, "gen_assets", "embedded_assets.c"))
-    srcs.extend(sorted(glob.glob(os.path.join(SHIM_DIR, "**", "*.c"), recursive=True)))
+    srcs.extend(sorted_rel(glob.glob(os.path.join(SHIM_DIR, "**", "*.c"), recursive=True)))
     srcs.append(os.path.join(WEB_DIR, "browser_main.c"))
     return srcs
 

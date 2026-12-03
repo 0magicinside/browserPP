@@ -34,7 +34,7 @@ def png_to_icon_c(png_path):
     return sym, w, h, bytes(data)
 
 icons = []
-for p in sorted(glob.glob(os.path.join(IMAGES_DIR, "*.png"))):
+for p in sorted(glob.glob(os.path.join(IMAGES_DIR, "*.png")), key=os.path.basename):
     icons.append(png_to_icon_c(p))
 
 # Write icons_data.c with all bitmaps and descriptors
@@ -73,11 +73,13 @@ for hname in header_names:
 
 # Embed assets/ files into VFS table
 asset_files = []
-for dirpath, _, filenames in os.walk(ASSETS_DIR):
+for dirpath, dirnames, filenames in os.walk(ASSETS_DIR):
+    dirnames.sort()
     for fn in sorted(filenames):
         full = os.path.join(dirpath, fn)
         rel = os.path.relpath(full, ASSETS_DIR).replace("\\", "/")
         asset_files.append((f"/app/assets/{rel}", full))
+asset_files.sort(key=lambda item: item[0])
 
 with open(os.path.join(GEN_ASSETS_DIR, "embedded_assets.c"), "w") as f:
     f.write('#include <stdint.h>\n#include <stddef.h>\n\n')

@@ -177,7 +177,7 @@ static void protopirate_scene_sub_decode_update_receiver_statusbar(
     if(ctx && ctx->frequency > 0U) {
         snprintf(
             frequency_str,
-            20,
+            sizeof(frequency_str),
             "%03lu.%02lu",
             (unsigned long)((ctx->frequency / 1000000UL) % 1000UL),
             (unsigned long)((ctx->frequency / 10000UL) % 100UL));
