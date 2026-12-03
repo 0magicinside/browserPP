@@ -1,0 +1,345 @@
+name: Build Flipper Zero FAPs (Momentum, Doctor FW, Unleashed)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish built .fap files to a GitHub Release"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag when publish_release=true (e.g. faps-latest)"
+        type: string
+        default: "faps-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-faps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-bridge-fap:
+    name: "pp_bridge.fap (${{ matrix.label }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: momentum_release
+            label: "Momentum release"
+            sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
+            sdk-channel: "release"
+          - id: momentum_dev
+            label: "Momentum dev"
+            sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
+            sdk-channel: "dev"
+          - id: unleashed_release
+            label: "Unleashed release"
+            sdk-index-url: "https://up.unleashedflip.com/directory.json"
+            sdk-channel: "release"
+          - id: unleashed_dev
+            label: "Unleashed dev"
+            sdk-index-url: "https://up.unleashedflip.com/directory.json"
+            sdk-channel: "dev"
+          - id: doctor_latest
+            label: "Doctor FW latest"
+            doctor-latest: true
+          - id: doctor_005
+            label: "Doctor FW doctor-005 (API 90.10, KS v2)"
+            sdk-url: "https://github.com/thedoctorz/doctor-firmware/releases/download/doctor-005/flipper-z-f7-sdk-doctor-005.zip"
+          - id: doctor_004
+            label: "Doctor FW doctor-004 (API 90.7)"
+            sdk-url: "https://github.com/thedoctorz/doctor-firmware/releases/download/doctor-004/flipper-z-f7-sdk-doctor-004.zip"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest Doctor FW SDK URL
+        id: resolve-sdk
+        if: matrix.doctor-latest == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/thedoctorz/doctor-firmware/releases/latest",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "browserPP-fap-ci",
+                  **(
+                      {"Authorization": f"Bearer {os.environ['GH_TOKEN']}"}
+                      if os.environ.get("GH_TOKEN")
+                      else {}
+                  ),
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+          tag = rel["tag_name"]
+          exact = f"flipper-z-f7-sdk-{tag}.zip"
+          url = next(
+              (a["browser_download_url"] for a in rel.get("assets", []) if a["name"] == exact),
+              None,
+          )
+          if not url:
+              url = next(
+                  (
+                      a["browser_download_url"]
+                      for a in rel.get("assets", [])
+                      if a["name"].startswith("flipper-z-f7-sdk-")
+                      and a["name"].endswith(".zip")
+                      and not a["name"].endswith("e.zip")
+                  ),
+                  None,
+              )
+          if not url:
+              raise RuntimeError(f"No f7 SDK zip asset found in doctor-firmware release {tag}")
+          print(f"Resolved Doctor FW latest: {tag} -> {url}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sdk_url={url}\n")
+              out.write(f"sdk_tag={tag}\n")
+          PY
+
+      - name: Build pp_bridge.fap with uFBT
+        id: build-fap
+        uses: flipperdevices/flipperzero-ufbt-action@v0.1.4
+        with:
+          app-dir: companion_fap
+          sdk-index-url: ${{ matrix.sdk-index-url || '' }}
+          sdk-channel: ${{ matrix.sdk-channel || '' }}
+          sdk-url: ${{ steps.resolve-sdk.outputs.sdk_url || matrix.sdk-url || '' }}
+
+      - name: Verify ELF metadata & SDK API symbols
+        env:
+          UFBT_STATUS_JSON: ${{ steps.build-fap.outputs.ufbt-status }}
+          TARGET_ID: ${{ matrix.id }}
+          TARGET_LABEL: ${{ matrix.label }}
+          SDK_TAG: ${{ steps.resolve-sdk.outputs.sdk_tag || '' }}
+        run: |
+          SDK_DIR=$(python3 -c 'import json,os; print(json.loads(os.environ["UFBT_STATUS_JSON"])["sdk_dir"])')
+          TC_DIR=$(python3 -c 'import json,os; print(json.loads(os.environ["UFBT_STATUS_JSON"])["toolchain_dir"])')
+          CSV_PATH=$(find "$SDK_DIR" -name "api_symbols.csv" | head -n 1)
+          READELF_BIN=$(find "$TC_DIR" -name "arm-none-eabi-readelf" -type f | head -n 1)
+          if [ -z "$CSV_PATH" ] || [ -z "$READELF_BIN" ]; then
+            echo "Error: Could not locate api_symbols.csv ($CSV_PATH) or readelf ($READELF_BIN)" >&2
+            exit 1
+          fi
+          mkdir -p out_artifact
+          OUT_FAP="out_artifact/pp_bridge_${TARGET_ID}.fap"
+          cp companion_fap/dist/pp_bridge.fap "$OUT_FAP"
+          python3 companion_fap/verify_fap.py \
+            --fap "$OUT_FAP" \
+            --csv "$CSV_PATH" \
+            --readelf "$READELF_BIN" \
+            --json-out "out_artifact/pp_bridge_${TARGET_ID}.json"
+
+      - name: Upload pp_bridge.fap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pp_bridge_${{ matrix.id }}
+          path: out_artifact/*
+          if-no-files-found: error
+
+  build-protopirate-fap:
+    name: "proto_pirate.fap (${{ matrix.label }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: momentum_release
+            label: "Momentum release"
+            sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
+            sdk-channel: "release"
+          - id: momentum_dev
+            label: "Momentum dev"
+            sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
+            sdk-channel: "dev"
+          - id: unleashed_release
+            label: "Unleashed release"
+            sdk-index-url: "https://up.unleashedflip.com/directory.json"
+            sdk-channel: "release"
+          - id: unleashed_dev
+            label: "Unleashed dev"
+            sdk-index-url: "https://up.unleashedflip.com/directory.json"
+            sdk-channel: "dev"
+          - id: doctor_latest
+            label: "Doctor FW latest"
+            doctor-latest: true
+          - id: doctor_005
+            label: "Doctor FW doctor-005 (API 90.10)"
+            sdk-url: "https://github.com/thedoctorz/doctor-firmware/releases/download/doctor-005/flipper-z-f7-sdk-doctor-005.zip"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest Doctor FW SDK URL
+        id: resolve-sdk
+        if: matrix.doctor-latest == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/thedoctorz/doctor-firmware/releases/latest",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "browserPP-fap-ci",
+                  **(
+                      {"Authorization": f"Bearer {os.environ['GH_TOKEN']}"}
+                      if os.environ.get("GH_TOKEN")
+                      else {}
+                  ),
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+          tag = rel["tag_name"]
+          exact = f"flipper-z-f7-sdk-{tag}.zip"
+          url = next(
+              (a["browser_download_url"] for a in rel.get("assets", []) if a["name"] == exact),
+              None,
+          )
+          if not url:
+              url = next(
+                  (
+                      a["browser_download_url"]
+                      for a in rel.get("assets", [])
+                      if a["name"].startswith("flipper-z-f7-sdk-")
+                      and a["name"].endswith(".zip")
+                      and not a["name"].endswith("e.zip")
+                  ),
+                  None,
+              )
+          if not url:
+              raise RuntimeError(f"No f7 SDK zip asset found in doctor-firmware release {tag}")
+          print(f"Resolved Doctor FW latest: {tag} -> {url}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sdk_url={url}\n")
+              out.write(f"sdk_tag={tag}\n")
+          PY
+
+      - name: Build proto_pirate.fap with uFBT
+        id: build-fap
+        uses: flipperdevices/flipperzero-ufbt-action@v0.1.4
+        with:
+          app-dir: .
+          sdk-index-url: ${{ matrix.sdk-index-url || '' }}
+          sdk-channel: ${{ matrix.sdk-channel || '' }}
+          sdk-url: ${{ steps.resolve-sdk.outputs.sdk_url || matrix.sdk-url || '' }}
+
+      - name: Verify ELF metadata & SDK API symbols
+        env:
+          UFBT_STATUS_JSON: ${{ steps.build-fap.outputs.ufbt-status }}
+          TARGET_ID: ${{ matrix.id }}
+        run: |
+          SDK_DIR=$(python3 -c 'import json,os; print(json.loads(os.environ["UFBT_STATUS_JSON"])["sdk_dir"])')
+          TC_DIR=$(python3 -c 'import json,os; print(json.loads(os.environ["UFBT_STATUS_JSON"])["toolchain_dir"])')
+          CSV_PATH=$(find "$SDK_DIR" -name "api_symbols.csv" | head -n 1)
+          READELF_BIN=$(find "$TC_DIR" -name "arm-none-eabi-readelf" -type f | head -n 1)
+          if [ -z "$CSV_PATH" ] || [ -z "$READELF_BIN" ]; then
+            echo "Error: Could not locate api_symbols.csv ($CSV_PATH) or readelf ($READELF_BIN)" >&2
+            exit 1
+          fi
+          mkdir -p out_artifact
+          OUT_FAP="out_artifact/proto_pirate_${TARGET_ID}.fap"
+          cp dist/proto_pirate.fap "$OUT_FAP"
+          python3 companion_fap/verify_fap.py \
+            --fap "$OUT_FAP" \
+            --csv "$CSV_PATH" \
+            --readelf "$READELF_BIN" \
+            --json-out "out_artifact/proto_pirate_${TARGET_ID}.json"
+          # Also include any non-embedded .fal plugins if present
+          for fal in dist/*.fal; do
+            if [ -f "$fal" ]; then
+              cp "$fal" out_artifact/
+            fi
+          done
+
+      - name: Upload proto_pirate.fap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: proto_pirate_${{ matrix.id }}
+          path: out_artifact/*
+          if-no-files-found: error
+
+  package-faps:
+    name: "Package & Summarize All FAPs"
+    needs: [build-bridge-fap, build-protopirate-fap]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all FAP artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_faps
+
+      - name: Assemble combined bundle & summary table
+        run: |
+          mkdir -p bundle/pp_bridge bundle/proto_pirate release_assets
+          find downloaded_faps -type f -name 'pp_bridge_*.fap' -exec cp {} bundle/pp_bridge/ \;
+          find downloaded_faps -type f -name 'proto_pirate_*.fap' -exec cp {} bundle/proto_pirate/ \;
+          find bundle -type f -name '*.fap' -exec cp {} release_assets/ \;
+          (cd release_assets && sha256sum *.fap | sort > SHA256SUMS.txt)
+          cp release_assets/SHA256SUMS.txt bundle/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import glob, json, os
+
+          rows = []
+          for jf in sorted(glob.glob("downloaded_faps/**/*.json", recursive=True)):
+              with open(jf, encoding="utf-8") as f:
+                  info = json.load(f)
+              rows.append(info)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as s:
+                  s.write("## Built & Verified Flipper Zero FAPs\n\n")
+                  s.write("| File | App | API | CSV | UND | Size | SHA-256 (prefix) |\n")
+                  s.write("|------|-----|-----|-----|-----|------|------------------|\n")
+                  for r in rows:
+                      s.write(
+                          f"| `{r['file']}` | {r['name']} | `{r['apiMajor']}.{r['apiMinor']}` | "
+                          f"`{r['csvVersion']}` | {r['undCount']} | {r['size']} B | `{r['sha256'][:16]}` |\n"
+                      )
+          PY
+
+      - name: Upload combined Flipper FAP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: flipper-faps-bundle
+          path: bundle
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on v* tag or manual publish_release)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber
+          else
+            gh release create "$TAG" release_assets/* \
+              --title "Flipper Zero FAPs ($TAG)" \
+              --notes "Automated uFBT builds of \`pp_bridge.fap\` and \`proto_pirate.fap\` for Momentum FW, Unleashed FW, and The Doctor's Firmware (verified against each SDK's \`api_symbols.csv\`)."
+          fi

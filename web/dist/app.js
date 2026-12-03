@@ -1424,7 +1424,7 @@ class ProtoPiratesHost {
         throw new Error(target.warning);
       }
       const serial = flipper.serial;
-      const expectedKsAbi = target.id === "doctor_005_api90" ? "cstr" : "furi";
+      const expectedKsAbi = target.ksAbi || (target.id === "doctor_005_api90" ? "cstr" : "furi");
       const needUpgrade =
         !serial.bridgeActive ||
         (serial.bridgeVersion > 0 && serial.bridgeVersion < 2) ||

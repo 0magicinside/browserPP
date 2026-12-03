@@ -102,11 +102,12 @@ export const BRIDGE_FAP_VARIANTS = [
   },
   {
     id: 'doctor_005_api90',
-    label: 'Doctor FW doctor-005 / dev (API 90, Keystore v2 ABI)',
+    label: 'Doctor FW doctor-005+ / dev (API 90, Keystore v2 ABI)',
     file: './faps/pp_bridge_doctor_005_api90.fap',
     firmware: 'The_Doctors_Firmware',
     apiMajor: 90,
     compatMajor: 87,
+    ksAbi: 'cstr',
   },
   {
     id: 'doctor_004_api90',
@@ -115,6 +116,7 @@ export const BRIDGE_FAP_VARIANTS = [
     firmware: 'The_Doctors_Firmware',
     apiMajor: 90,
     compatMajor: 87,
+    ksAbi: 'furi',
   },
 ];
 
@@ -165,7 +167,7 @@ export function selectBridgeFapVariant(deviceInfo = {}) {
       chosen = getBridgeFapVariantById('doctor_004_api90');
     } else if (
       (Number.isFinite(sdkMajor) && sdkMajor >= 90) ||
-      /doctor-00[5-9]\b/.test(ver) ||
+      /doctor-(?:00[5-9]|0[1-9]\d|[1-9]\d\d)\b/.test(ver) ||
       !Number.isFinite(sdkMajor)
     ) {
       chosen = getBridgeFapVariantById('doctor_005_api90');
@@ -174,7 +176,7 @@ export function selectBridgeFapVariant(deviceInfo = {}) {
       chosen = getBridgeFapVariantById('doctor_005_api90');
       exactMatch = false;
       supported = false;
-      warning = `Doctor FW API ${sdkMajor}.${Number.isFinite(sdkMinor) ? sdkMinor : '?'} is older than supported doctor-001..005 builds.`;
+      warning = `Doctor FW API ${sdkMajor}.${Number.isFinite(sdkMinor) ? sdkMinor : '?'} is older than supported doctor-001+ builds.`;
     }
   } else if (fork.includes('momentum') || /\bmntm[-_ ]/.test(ver)) {
     if (effectiveMajor === 87) {
@@ -953,7 +955,8 @@ export class FlipperSerialRadio {
       }
       const expectedTarget = selectBridgeFapVariant(this.deviceInfo);
       if (expectedTarget.exactMatch && this.bridgeKsAbi) {
-        const expectedKsAbi = expectedTarget.id === "doctor_005_api90" ? "cstr" : "furi";
+        const expectedKsAbi =
+          expectedTarget.ksAbi || (expectedTarget.id === "doctor_005_api90" ? "cstr" : "furi");
         if (this.bridgeKsAbi !== expectedKsAbi) {
           throw new Error(
             `Running Bridge Keystore ABI mismatch (${this.bridgeKsAbi} on ${expectedTarget.detectedSummary}; expected ${expectedKsAbi}) — close Bridge on Flipper and click Install & Start Bridge .fap.`

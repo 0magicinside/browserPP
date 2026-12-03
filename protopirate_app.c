@@ -81,8 +81,11 @@ ProtoPirateApp* protopirate_app_alloc() {
         app->view_dispatcher, ProtoPirateViewSubmenu, submenu_get_view(app->submenu));
 
     // File Browser path
-    app->file_path = malloc(strlen(PROTOPIRATE_APP_FOLDER) + 1);
-    snprintf(app->file_path, strlen(PROTOPIRATE_APP_FOLDER) + 1, PROTOPIRATE_APP_FOLDER);
+    size_t folder_len = strlen(PROTOPIRATE_APP_FOLDER) + 1;
+    app->file_path = malloc(folder_len);
+    if(app->file_path) {
+        snprintf(app->file_path, folder_len, "%s", PROTOPIRATE_APP_FOLDER);
+    }
 
     // Load saved settings
     ProtoPirateSettings settings;

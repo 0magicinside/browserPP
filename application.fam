@@ -22,6 +22,8 @@ _EMBEDDED_FALS = ProtoPirateDefineEnabled("EMBEDDED_FALS")
 
 _MAIN_APP_SOURCES = [
     "*.c*",
+    "!web",
+    "!companion_fap",
     "!helpers/protopirate_models.c",
     "!helpers/variable_item_list.c",
     "!protocols/plugins",

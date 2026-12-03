@@ -502,8 +502,9 @@ static LevelDuration pp_tx_ram_yield_cb(void* context) {
     }
     int32_t d = app->tx_pulses[app->tx_idx++];
     bool lvl = (d > 0);
-    uint32_t dur = (uint32_t)(d < 0 ? -d : d);
+    uint32_t dur = (uint32_t)(d < 0 ? -(int64_t)d : (int64_t)d);
     if(dur == 0) dur = 1;
+    if(dur >= LevelDurationWait) dur = LevelDurationWait - 1U;
     return level_duration_make(lvl, dur);
 }
 
@@ -711,11 +712,17 @@ static bool pp_radio_tx_file(
     if(!enc) {
         pp_radio_release(app);
         snprintf(err_buf, err_cap, "Out of memory");
+        if(was_rx) {
+            char ig[64];
+            pp_radio_start_rx(
+                app, prev_freq, prev_ext, prev_preset, prev_custom, prev_custom_len, prev_label, ig, sizeof(ig));
+        }
         return false;
     }
 
     bool tx_success = false;
     if(repeat == 0) repeat = 1;
+    if(repeat > 20) repeat = 20;
     for(uint32_t r = 0; r < repeat && !app->exiting && !app->stop_session; r++) {
         if(!subghz_file_encoder_worker_start(enc, file_path, subghz_devices_get_name(app->device))) {
             snprintf(err_buf, err_cap, "Failed to start SubGhzFileEncoderWorker");
@@ -808,9 +815,20 @@ static void pp_cmd_ks_raw(PpBridgeApp* app, PipeSide* pipe, const char* path) {
             uint8_t iv_skip[16];
             flipper_format_read_hex(ff, "IV", iv_skip, 16);
             flipper_format_read_string(ff, "Encrypt_data", temp);
-            uint8_t nl;
-            stream_read(stream, &nl, 1);
-            data_size = stream_size(stream) - stream_tell(stream);
+            uint8_t nl = 0;
+            if(stream_read(stream, &nl, 1) == 1) {
+                if(nl == '\r') {
+                    uint8_t lf = 0;
+                    if(stream_read(stream, &lf, 1) == 1 && lf != '\n') {
+                        stream_seek(stream, -1, StreamOffsetFromCurrent);
+                    }
+                } else if(nl != '\n') {
+                    stream_seek(stream, -1, StreamOffsetFromCurrent);
+                }
+            }
+            size_t total_sz = stream_size(stream);
+            size_t cur_pos = stream_tell(stream);
+            data_size = (total_sz > cur_pos) ? (total_sz - cur_pos) : 0;
             header_ok = (data_size > 0 && data_size <= PP_RAW_KS_MAX_BYTES);
             if(header_ok) {
                 uint8_t* raw = malloc(data_size);
@@ -1333,6 +1351,7 @@ static void pp_bridge_cli(PipeSide* pipe, FuriString* args, void* context) {
 
         char* line_buf = malloc(PP_LINE_BUF_CAP);
         size_t line_len = 0;
+        bool line_overflow = false;
         uint32_t last_rssi_tick = furi_get_tick();
         uint32_t last_ui_tick = last_rssi_tick;
 
@@ -1349,16 +1368,21 @@ static void pp_bridge_cli(PipeSide* pipe, FuriString* args, void* context) {
                         app->stop_session = true;
                         break;
                     } else if(c == '\r' || c == '\n') {
-                        if(line_len > 0) {
+                        if(line_overflow) {
+                            line_overflow = false;
+                            line_len = 0;
+                        } else if(line_len > 0) {
                             line_buf[line_len] = '\0';
                             pp_dispatch_line(app, pipe, line_buf);
                             line_len = 0;
                         }
                     } else if(c >= 0x20 && c < 0x7F) {
+                        if(line_overflow) continue;
                         if(line_len + 1 < PP_LINE_BUF_CAP) {
                             line_buf[line_len++] = (char)c;
                         } else {
                             line_len = 0;
+                            line_overflow = true;
                             pp_pipe_printf(pipe, "ERR Line too long\r\n");
                         }
                     }
@@ -1472,6 +1496,7 @@ int32_t pp_bridge_app(void* p) {
     UNUSED(p);
 
     PpBridgeApp* app = calloc(1, sizeof(PpBridgeApp));
+    if(!app) return -1;
     app->lock = furi_mutex_alloc(FuriMutexTypeNormal);
     app->ui_queue = furi_message_queue_alloc(8, sizeof(uint8_t));
     app->gui = furi_record_open(RECORD_GUI);

@@ -8,6 +8,22 @@
 
 #define TAG "SubGhzProtocolStarLine"
 
+static inline const char* star_line_ks_name_furi(const FuriString* s) {
+    return s ? furi_string_get_cstr(s) : "";
+}
+
+static inline const char* star_line_ks_name_cstr(const char* s) {
+    return s ? s : "";
+}
+
+#define star_line_ks_name(x)                       \
+    _Generic(                                      \
+        (x),                                       \
+        const char*: star_line_ks_name_cstr,       \
+        char*: star_line_ks_name_cstr,             \
+        const FuriString*: star_line_ks_name_furi, \
+        FuriString*: star_line_ks_name_furi)(x)
+
 static const SubGhzBlockConst subghz_protocol_star_line_const = {
     .te_short = 250,
     .te_long = 500,
@@ -30,6 +46,8 @@ struct SubGhzProtocolDecoderStarLine {
     uint16_t header_count;
     SubGhzKeystore* keystore;
     const char* manufacture_name;
+    const char* mfname;
+    uint8_t kl_type;
 
     FuriString* manufacture_from_file;
 };
@@ -42,6 +60,8 @@ struct SubGhzProtocolEncoderStarLine {
 
     SubGhzKeystore* keystore;
     const char* manufacture_name;
+    const char* mfname;
+    uint8_t kl_type;
 
     FuriString* manufacture_from_file;
 };
@@ -116,7 +136,9 @@ const SubGhzProtocol subghz_protocol_star_line = {
 static void subghz_protocol_star_line_check_remote_controller(
     SubGhzBlockGeneric* instance,
     SubGhzKeystore* keystore,
-    const char** manufacture_name);
+    const char** manufacture_name,
+    const char** mfname_state,
+    uint8_t* kl_type_state);
 #if PROTOPIRATE_WITH_ENCODER
 
 void* subghz_protocol_encoder_star_line_alloc(SubGhzEnvironment* environment) {
@@ -125,6 +147,8 @@ void* subghz_protocol_encoder_star_line_alloc(SubGhzEnvironment* environment) {
     instance->base.protocol = &subghz_protocol_star_line;
     instance->generic.protocol_name = instance->base.protocol->name;
     instance->keystore = subghz_environment_get_keystore(environment);
+    instance->mfname = "";
+    instance->kl_type = 0;
 
     instance->manufacture_from_file = furi_string_alloc();
 
@@ -175,43 +199,43 @@ static bool
         code_found_reverse = subghz_protocol_blocks_reverse_key(
             instance->generic.data, instance->generic.data_count_bit);
         hop = code_found_reverse & 0x00000000ffffffff;
-    } else {
-        uint8_t kl_type_en = instance->keystore->kl_type;
-        for
-            M_EACH(
-                manufacture_code,
-                *subghz_keystore_get_data(instance->keystore),
-                SubGhzKeyArray_t) {
-                res = strcmp(
-                    furi_string_get_cstr(manufacture_code->name), instance->manufacture_name);
-                if(res == 0) {
-                    switch(manufacture_code->type) {
-                    case KEELOQ_LEARNING_SIMPLE:
-                        //Simple Learning
-                        hop =
-                            subghz_protocol_keeloq_common_encrypt(decrypt, manufacture_code->key);
-                        break;
-                    case KEELOQ_LEARNING_NORMAL:
-                        //Normal Learning
-                        man = subghz_protocol_keeloq_common_normal_learning(
-                            fix, manufacture_code->key);
-                        hop = subghz_protocol_keeloq_common_encrypt(decrypt, man);
-                        break;
-                    case KEELOQ_LEARNING_UNKNOWN:
-                        if(kl_type_en == 1) {
+    } else if(instance->keystore) {
+        uint8_t kl_type_en = instance->kl_type;
+        SubGhzKeyArray_t* key_data = subghz_keystore_get_data(instance->keystore);
+        if(key_data) {
+            for
+                M_EACH(manufacture_code, *key_data, SubGhzKeyArray_t) {
+                    res = strcmp(
+                        star_line_ks_name(manufacture_code->name), instance->manufacture_name);
+                    if(res == 0) {
+                        switch(manufacture_code->type) {
+                        case KEELOQ_LEARNING_SIMPLE:
+                            //Simple Learning
                             hop = subghz_protocol_keeloq_common_encrypt(
                                 decrypt, manufacture_code->key);
-                        }
-                        if(kl_type_en == 2) {
+                            break;
+                        case KEELOQ_LEARNING_NORMAL:
+                            //Normal Learning
                             man = subghz_protocol_keeloq_common_normal_learning(
                                 fix, manufacture_code->key);
                             hop = subghz_protocol_keeloq_common_encrypt(decrypt, man);
+                            break;
+                        case KEELOQ_LEARNING_UNKNOWN:
+                            if(kl_type_en == 1) {
+                                hop = subghz_protocol_keeloq_common_encrypt(
+                                    decrypt, manufacture_code->key);
+                            }
+                            if(kl_type_en == 2) {
+                                man = subghz_protocol_keeloq_common_normal_learning(
+                                    fix, manufacture_code->key);
+                                hop = subghz_protocol_keeloq_common_encrypt(decrypt, man);
+                            }
+                            break;
                         }
                         break;
                     }
-                    break;
                 }
-            }
+        }
     }
     if(hop) {
         uint64_t yek = (uint64_t)fix << 32 | hop;
@@ -291,7 +315,11 @@ static SubGhzProtocolStatus subghz_protocol_encoder_star_line_serialize(
     SubGhzProtocolEncoderStarLine* instance,
     FlipperFormat* flipper_format) {
     subghz_protocol_star_line_check_remote_controller(
-        &instance->generic, instance->keystore, &instance->manufacture_name);
+        &instance->generic,
+        instance->keystore,
+        &instance->manufacture_name,
+        &instance->mfname,
+        &instance->kl_type);
 
     SubGhzProtocolStatus ret = SubGhzProtocolStatusError;
 
@@ -381,11 +409,17 @@ SubGhzProtocolStatus
     if(flipper_format_read_string(
            flipper_format, FF_MANUFACTURE, instance->manufacture_from_file)) {
         instance->manufacture_name = furi_string_get_cstr(instance->manufacture_from_file);
-        instance->keystore->mfname = instance->manufacture_name;
+        instance->mfname = instance->manufacture_name;
+    } else {
+        instance->mfname = "";
     }
 
     subghz_protocol_star_line_check_remote_controller(
-        &instance->generic, instance->keystore, &instance->manufacture_name);
+        &instance->generic,
+        instance->keystore,
+        &instance->manufacture_name,
+        &instance->mfname,
+        &instance->kl_type);
 
     subghz_protocol_encoder_star_line_get_upload(instance, instance->generic.btn);
     subghz_protocol_encoder_star_line_serialize(instance, flipper_format);
@@ -396,13 +430,15 @@ SubGhzProtocolStatus
 
 #endif
 void* subghz_protocol_decoder_star_line_alloc(SubGhzEnvironment* environment) {
-    SubGhzProtocolDecoderStarLine* instance = malloc(sizeof(SubGhzProtocolDecoderStarLine));
+    SubGhzProtocolDecoderStarLine* instance = calloc(1, sizeof(SubGhzProtocolDecoderStarLine));
     instance->base.protocol = &subghz_protocol_star_line;
     instance->generic.protocol_name = instance->base.protocol->name;
 
     instance->manufacture_from_file = furi_string_alloc();
 
     instance->keystore = subghz_environment_get_keystore(environment);
+    instance->mfname = "";
+    instance->kl_type = 0;
 
     return instance;
 }
@@ -417,9 +453,8 @@ void subghz_protocol_decoder_star_line_free(void* context) {
 void subghz_protocol_decoder_star_line_reset(void* context) {
     SubGhzProtocolDecoderStarLine* instance = context;
     instance->decoder.parser_step = StarLineDecoderStepReset;
-    // TODO
-    instance->keystore->mfname = "";
-    instance->keystore->kl_type = 0;
+    instance->mfname = "";
+    instance->kl_type = 0;
 }
 
 void subghz_protocol_decoder_star_line_feed(void* context, bool level, uint32_t duration) {
@@ -551,107 +586,109 @@ static uint8_t subghz_protocol_star_line_check_remote_controller_selector(
     uint32_t fix,
     uint32_t hop,
     SubGhzKeystore* keystore,
-    const char** manufacture_name) {
+    const char** manufacture_name,
+    const char** mfname_state,
+    uint8_t* kl_type_state) {
     uint16_t end_serial = (uint16_t)(fix & 0xFF);
     uint8_t btn = (uint8_t)(fix >> 24);
     uint32_t decrypt = 0;
     uint64_t man_normal_learning;
     bool mf_not_set = false;
-    // TODO:
-    // if(mfname == 0x0) {
-    //     mfname = "";
-    // }
 
-    const char* mfname = keystore->mfname;
+    const char* mfname = (mfname_state && *mfname_state) ? *mfname_state : "";
 
     if(strcmp(mfname, "Unknown") == 0) {
         return 1;
     } else if(strcmp(mfname, "") == 0) {
         mf_not_set = true;
     }
-    for
-        M_EACH(manufacture_code, *subghz_keystore_get_data(keystore), SubGhzKeyArray_t) {
-            if(mf_not_set || (strcmp(furi_string_get_cstr(manufacture_code->name), mfname) == 0)) {
-                switch(manufacture_code->type) {
-                case KEELOQ_LEARNING_SIMPLE:
-                    // Simple Learning
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, manufacture_code->key);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        return 1;
+    SubGhzKeyArray_t* key_data = keystore ? subghz_keystore_get_data(keystore) : NULL;
+    if(key_data) {
+        for
+            M_EACH(manufacture_code, *key_data, SubGhzKeyArray_t) {
+                const char* key_name = star_line_ks_name(manufacture_code->name);
+                if(mf_not_set || (strcmp(key_name, mfname) == 0)) {
+                    switch(manufacture_code->type) {
+                    case KEELOQ_LEARNING_SIMPLE:
+                        // Simple Learning
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, manufacture_code->key);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            return 1;
+                        }
+                        break;
+                    case KEELOQ_LEARNING_NORMAL:
+                        // Normal Learning
+                        // https://phreakerclub.com/forum/showpost.php?p=43557&postcount=37
+                        man_normal_learning = subghz_protocol_keeloq_common_normal_learning(
+                            fix, manufacture_code->key);
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            return 1;
+                        }
+                        break;
+                    case KEELOQ_LEARNING_UNKNOWN:
+                        // Simple Learning
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, manufacture_code->key);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            if(kl_type_state) *kl_type_state = 1;
+                            return 1;
+                        }
+                        // Check for mirrored man
+                        uint64_t man_rev = 0;
+                        uint64_t man_rev_byte = 0;
+                        for(uint8_t i = 0; i < 64; i += 8) {
+                            man_rev_byte = (uint8_t)(manufacture_code->key >> i);
+                            man_rev = man_rev | man_rev_byte << (56 - i);
+                        }
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_rev);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            if(kl_type_state) *kl_type_state = 1;
+                            return 1;
+                        }
+                        //###########################
+                        // Normal Learning
+                        // https://phreakerclub.com/forum/showpost.php?p=43557&postcount=37
+                        man_normal_learning = subghz_protocol_keeloq_common_normal_learning(
+                            fix, manufacture_code->key);
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            if(kl_type_state) *kl_type_state = 2;
+                            return 1;
+                        }
+                        // Check for mirrored man
+                        man_normal_learning =
+                            subghz_protocol_keeloq_common_normal_learning(fix, man_rev);
+                        decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
+                        if(subghz_protocol_star_line_check_decrypt(
+                               instance, decrypt, btn, end_serial)) {
+                            *manufacture_name = key_name;
+                            if(mfname_state) *mfname_state = *manufacture_name;
+                            if(kl_type_state) *kl_type_state = 2;
+                            return 1;
+                        }
+                        break;
                     }
-                    break;
-                case KEELOQ_LEARNING_NORMAL:
-                    // Normal Learning
-                    // https://phreakerclub.com/forum/showpost.php?p=43557&postcount=37
-                    man_normal_learning =
-                        subghz_protocol_keeloq_common_normal_learning(fix, manufacture_code->key);
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        return 1;
-                    }
-                    break;
-                case KEELOQ_LEARNING_UNKNOWN:
-                    // Simple Learning
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, manufacture_code->key);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        keystore->kl_type = 1;
-                        return 1;
-                    }
-                    // Check for mirrored man
-                    uint64_t man_rev = 0;
-                    uint64_t man_rev_byte = 0;
-                    for(uint8_t i = 0; i < 64; i += 8) {
-                        man_rev_byte = (uint8_t)(manufacture_code->key >> i);
-                        man_rev = man_rev | man_rev_byte << (56 - i);
-                    }
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_rev);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        keystore->kl_type = 1;
-                        return 1;
-                    }
-                    //###########################
-                    // Normal Learning
-                    // https://phreakerclub.com/forum/showpost.php?p=43557&postcount=37
-                    man_normal_learning =
-                        subghz_protocol_keeloq_common_normal_learning(fix, manufacture_code->key);
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        keystore->kl_type = 2;
-                        return 1;
-                    }
-                    // Check for mirrored man
-                    man_normal_learning =
-                        subghz_protocol_keeloq_common_normal_learning(fix, man_rev);
-                    decrypt = subghz_protocol_keeloq_common_decrypt(hop, man_normal_learning);
-                    if(subghz_protocol_star_line_check_decrypt(
-                           instance, decrypt, btn, end_serial)) {
-                        *manufacture_name = furi_string_get_cstr(manufacture_code->name);
-                        keystore->mfname = *manufacture_name;
-                        keystore->kl_type = 2;
-                        return 1;
-                    }
-                    break;
                 }
             }
-        }
+    }
 
     *manufacture_name = "Unknown";
-    keystore->mfname = "Unknown";
+    if(mfname_state) *mfname_state = "Unknown";
     instance->cnt = 0;
 
     return 0;
@@ -666,13 +703,15 @@ static uint8_t subghz_protocol_star_line_check_remote_controller_selector(
 static void subghz_protocol_star_line_check_remote_controller(
     SubGhzBlockGeneric* instance,
     SubGhzKeystore* keystore,
-    const char** manufacture_name) {
+    const char** manufacture_name,
+    const char** mfname_state,
+    uint8_t* kl_type_state) {
     uint64_t key = subghz_protocol_blocks_reverse_key(instance->data, instance->data_count_bit);
     uint32_t key_fix = key >> 32;
     uint32_t key_hop = key & 0x00000000ffffffff;
 
     subghz_protocol_star_line_check_remote_controller_selector(
-        instance, key_fix, key_hop, keystore, manufacture_name);
+        instance, key_fix, key_hop, keystore, manufacture_name, mfname_state, kl_type_state);
 
     instance->serial = key_fix & 0x00FFFFFF;
     instance->btn = key_fix >> 24;
@@ -684,7 +723,11 @@ SubGhzProtocolStatus subghz_protocol_decoder_star_line_serialize(
     SubGhzRadioPreset* preset) {
     SubGhzProtocolDecoderStarLine* instance = context;
     subghz_protocol_star_line_check_remote_controller(
-        &instance->generic, instance->keystore, &instance->manufacture_name);
+        &instance->generic,
+        instance->keystore,
+        &instance->manufacture_name,
+        &instance->mfname,
+        &instance->kl_type);
 
     SubGhzProtocolStatus ret = SubGhzProtocolStatusError;
 
@@ -809,8 +852,9 @@ SubGhzProtocolStatus
         if(flipper_format_read_string(
                flipper_format, FF_MANUFACTURE, instance->manufacture_from_file)) {
             instance->manufacture_name = furi_string_get_cstr(instance->manufacture_from_file);
-            instance->keystore->mfname = instance->manufacture_name;
+            instance->mfname = instance->manufacture_name;
         } else {
+            instance->mfname = "";
             FURI_LOG_D(TAG, "DECODER: Missing Manufacture");
         }
 
@@ -826,7 +870,11 @@ void subghz_protocol_decoder_star_line_get_string(void* context, FuriString* out
     SubGhzProtocolDecoderStarLine* instance = context;
 
     subghz_protocol_star_line_check_remote_controller(
-        &instance->generic, instance->keystore, &instance->manufacture_name);
+        &instance->generic,
+        instance->keystore,
+        &instance->manufacture_name,
+        &instance->mfname,
+        &instance->kl_type);
 
     uint32_t code_found_hi = instance->generic.data >> 32;
     uint32_t code_found_lo = instance->generic.data & 0x00000000ffffffff;

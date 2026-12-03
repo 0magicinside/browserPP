@@ -20,12 +20,6 @@
 #define g5(x, a, b, c, d, e) \
     (bit(x, a) + bit(x, b) * 2 + bit(x, c) * 4 + bit(x, d) * 8 + bit(x, e) * 16)
 
-struct SubGhzKeystore {
-    SubGhzKeyArray_t data;
-    const char* mfname;
-    uint8_t kl_type;
-};
-
 /*
  * Keeloq
  * https://ru.wikipedia.org/wiki/KeeLoq
