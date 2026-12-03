@@ -504,7 +504,7 @@ static LevelDuration pp_tx_ram_yield_cb(void* context) {
     bool lvl = (d > 0);
     uint32_t dur = (uint32_t)(d < 0 ? -(int64_t)d : (int64_t)d);
     if(dur == 0) dur = 1;
-    if(dur >= LevelDurationWait) dur = LevelDurationWait - 1U;
+    if(dur > 0x7FFFFFFDU) dur = 0x7FFFFFFDU;
     return level_duration_make(lvl, dur);
 }
 

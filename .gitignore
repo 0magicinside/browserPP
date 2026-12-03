@@ -6,3 +6,5 @@ companion_fap/dist/
 .env
 .ufbt
 .DS_Store
+__pycache__/
+*.pyc

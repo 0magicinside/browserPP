@@ -118,6 +118,7 @@ jobs:
         uses: flipperdevices/flipperzero-ufbt-action@v0.1.4
         with:
           app-dir: companion_fap
+          sdk-hw-target: f7
           sdk-index-url: ${{ matrix.sdk-index-url || '' }}
           sdk-channel: ${{ matrix.sdk-channel || '' }}
           sdk-url: ${{ steps.resolve-sdk.outputs.sdk_url || matrix.sdk-url || '' }}
@@ -240,6 +241,7 @@ jobs:
         uses: flipperdevices/flipperzero-ufbt-action@v0.1.4
         with:
           app-dir: .
+          sdk-hw-target: f7
           sdk-index-url: ${{ matrix.sdk-index-url || '' }}
           sdk-channel: ${{ matrix.sdk-channel || '' }}
           sdk-url: ${{ steps.resolve-sdk.outputs.sdk_url || matrix.sdk-url || '' }}
