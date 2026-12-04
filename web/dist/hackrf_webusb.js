@@ -559,13 +559,21 @@ export function synthesizeSubGhzIq({
   const spec = resolveHackRfPresetParams(presetName, customPresetHex);
   const amp = Math.max(16, Math.min(126, Math.round(Number(amplitude) || 110)));
 
-  let oneBurstUs = 0;
+  const pulseSamples = new Uint32Array(nPulses);
+  let oneBurstSamples = 0;
   for (let i = 0; i < nPulses; i++) {
-    oneBurstUs += Math.max(0, Number(durs[i] || 0));
+    const durUs = Math.max(0, Number(durs[i] || 0));
+    const samples = Math.max(1, Math.round((durUs * fs) / 1e6));
+    pulseSamples[i] = samples;
+    oneBurstSamples += samples;
   }
   const interBurstGapUs = repCount > 1 ? 15000 : 0;
-  const totalUs = oneBurstUs * repCount + interBurstGapUs * (repCount - 1) + 4000;
-  const rawSamples = Math.max(1, Math.ceil((totalUs * fs) / 1e6));
+  const gapSamples = interBurstGapUs > 0 ? Math.round((interBurstGapUs * fs) / 1e6) : 0;
+  const tailSilenceSamples = Math.ceil((4000 * fs) / 1e6);
+  const rawSamples = Math.max(
+    1,
+    oneBurstSamples * repCount + gapSamples * (repCount - 1) + tailSilenceSamples
+  );
   const rawBytes = rawSamples * 2;
   const paddedBytes = Math.ceil(rawBytes / 512) * 512;
 
@@ -602,8 +610,7 @@ export function synthesizeSubGhzIq({
 
   for (let r = 0; r < repCount; r++) {
     for (let i = 0; i < nPulses; i++) {
-      const durUs = Math.max(0, Number(durs[i] || 0));
-      const samples = Math.max(1, Math.round((durUs * fs) / 1e6));
+      const samples = pulseSamples[i];
       const lvl = Number(levels[i] || 0) ? 1 : 0;
 
       if (spec.mode === "ook") {
@@ -613,9 +620,8 @@ export function synthesizeSubGhzIq({
         writeTone(samples, fTone, amp);
       }
     }
-    if (r < repCount - 1 && interBurstGapUs > 0) {
-      const gapSamples = Math.round((interBurstGapUs * fs) / 1e6);
-      writeTone(gapSamples, ifOffsetHz, spec.mode === "ook" ? 0 : 0);
+    if (r < repCount - 1 && gapSamples > 0) {
+      writeTone(gapSamples, ifOffsetHz, 0);
     }
   }
 
@@ -935,22 +941,27 @@ export class HackRfWebUsbRadio {
       this.lastRssi = -108.0;
       this.rxInflight.clear();
 
-      await this._ctrlOut(
-        HACKRF_VENDOR_REQUEST.SET_TRANSCEIVER_MODE,
-        HACKRF_TRANSCEIVER_MODE.OFF,
-        0
-      );
-      await this._probeDeviceInfo();
-      this.antennaPowerSupported = this.deviceInfo.board_id !== 1 && this.deviceInfo.board_id !== 3;
-      this._antennaExplicitlySet = false;
-      await this._setSampleRateAndFilter(this.sampleRate);
-      await this._applyGains();
+      try {
+        await this._ctrlOut(
+          HACKRF_VENDOR_REQUEST.SET_TRANSCEIVER_MODE,
+          HACKRF_TRANSCEIVER_MODE.OFF,
+          0
+        );
+        await this._probeDeviceInfo();
+        this.antennaPowerSupported = this.deviceInfo.board_id !== 1 && this.deviceInfo.board_id !== 3;
+        this._antennaExplicitlySet = false;
+        await this._setSampleRateAndFilter(this.sampleRate);
+        await this._applyGains();
 
-      this._log(
-        `Connected ${this.deviceInfo.hardware_name} (${this.deviceInfo.firmware_version}) via WebUSB`
-      );
-      this._emitState();
-      return { ...this.deviceInfo };
+        this._log(
+          `Connected ${this.deviceInfo.hardware_name} (${this.deviceInfo.firmware_version}) via WebUSB`
+        );
+        this._emitState();
+        return { ...this.deviceInfo };
+      } catch (err) {
+        await this._closeDevice();
+        throw err;
+      }
     });
   }
 
@@ -1010,6 +1021,15 @@ export class HackRfWebUsbRadio {
   }
 
   async setGainConfig(cfg = {}) {
+    const prev = {
+      lnaGain: this.lnaGain,
+      vgaGain: this.vgaGain,
+      txVgaGain: this.txVgaGain,
+      ampEnabled: this.ampEnabled,
+      antennaPower: this.antennaPower,
+      antennaExplicit: this._antennaExplicitlySet,
+    };
+
     if (cfg.lnaGain !== undefined) this.lnaGain = Number(cfg.lnaGain);
     if (cfg.vgaGain !== undefined) this.vgaGain = Number(cfg.vgaGain);
     if (cfg.txVgaGain !== undefined) this.txVgaGain = Number(cfg.txVgaGain);
@@ -1019,15 +1039,31 @@ export class HackRfWebUsbRadio {
       this._antennaExplicitlySet = true;
     }
 
-    if (this.connected && this.device) {
-      await this._enqueueOp(async () => {
-        if (!this.connected) return;
-        await this._applyGains();
-      });
-    } else {
-      this.demod.setGainDb(this.lnaGain + this.vgaGain + (this.ampEnabled ? 14 : 0));
+    try {
+      if (this.connected && this.device) {
+        await this._enqueueOp(async () => {
+          if (!this.connected) return;
+          try {
+            await this._applyGains();
+          } catch (err) {
+            if (!/Bias-T|ANTENNA/i.test(err?.message || "")) {
+              this.lnaGain = prev.lnaGain;
+              this.vgaGain = prev.vgaGain;
+              this.txVgaGain = prev.txVgaGain;
+              this.ampEnabled = prev.ampEnabled;
+              this.antennaPower = prev.antennaPower;
+              this._antennaExplicitlySet = prev.antennaExplicit;
+              this.demod.setGainDb(this.lnaGain + this.vgaGain + (this.ampEnabled ? 14 : 0));
+            }
+            throw err;
+          }
+        });
+      } else {
+        this.demod.setGainDb(this.lnaGain + this.vgaGain + (this.ampEnabled ? 14 : 0));
+      }
+    } finally {
+      this._emitState();
     }
-    this._emitState();
   }
 
   _handleRxTransferResult(res) {
@@ -1231,6 +1267,7 @@ export class HackRfWebUsbRadio {
       this.mode = "tx";
       this._emitState();
 
+      let txModeEntered = false;
       try {
         const iqSamples = synthesizeSubGhzIq({
           presetName,
@@ -1251,18 +1288,25 @@ export class HackRfWebUsbRadio {
           HACKRF_TRANSCEIVER_MODE.TRANSMIT,
           0
         );
+        txModeEntered = true;
 
         const chunkBytes = 65536;
         for (let off = 0; off < iqSamples.length; off += chunkBytes) {
           const end = Math.min(iqSamples.length, off + chunkBytes);
           const slice = iqSamples.subarray(off, end);
-          await this.device.transferOut(HACKRF_ENDPOINTS.TX_OUT, slice);
+          const txRes = await this.device.transferOut(HACKRF_ENDPOINTS.TX_OUT, slice);
+          if (txRes && txRes.status && txRes.status !== "ok") {
+            throw new Error(`HackRF TX bulk transfer failed: ${txRes.status}`);
+          }
         }
 
         // Flush HackRF TX FIFO with txBufferSize trailing zeros, then allow SRAM DMA buffer
         // to drain through the DAC before switching off transceiver RF output.
         const flushChunk = new Uint8Array(Math.ceil(this.txBufferSize / 512) * 512);
-        await this.device.transferOut(HACKRF_ENDPOINTS.TX_OUT, flushChunk);
+        const flushRes = await this.device.transferOut(HACKRF_ENDPOINTS.TX_OUT, flushChunk);
+        if (flushRes && flushRes.status && flushRes.status !== "ok") {
+          throw new Error(`HackRF TX flush transfer failed: ${flushRes.status}`);
+        }
         const txDrainMs = Math.max(
           15,
           Math.ceil((this.txBufferSize / (2 * Math.max(1, this.sampleRate))) * 1000) + 12
@@ -1274,15 +1318,27 @@ export class HackRfWebUsbRadio {
           HACKRF_TRANSCEIVER_MODE.OFF,
           0
         );
+        txModeEntered = false;
 
         this._log(
           `HackRF TX sent ${iqSamples.length / 2} IQ samples @ ${(targetFreq / 1e6).toFixed(3)} MHz (${spec.label})`
         );
       } finally {
+        if (txModeEntered && this.connected && this.device && this.device.opened) {
+          await this._ctrlOut(
+            HACKRF_VENDOR_REQUEST.SET_TRANSCEIVER_MODE,
+            HACKRF_TRANSCEIVER_MODE.OFF,
+            0
+          ).catch(() => {});
+        }
         this.mode = "idle";
         this._emitState();
         if (wasRx && this.connected) {
-          await this._startRxUnlocked(prevFreq, { customPreset: prevPreset });
+          try {
+            await this._startRxUnlocked(prevFreq, { customPreset: prevPreset });
+          } catch (resumeErr) {
+            this._log(`Failed to resume HackRF RX after TX: ${resumeErr?.message || resumeErr}`, true);
+          }
         }
       }
     });

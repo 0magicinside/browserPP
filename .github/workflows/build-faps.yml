@@ -35,6 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - id: ofw_api88
+            label: "Official FW release (API 88)"
+            sdk-index-url: "https://update.flipperzero.one/firmware/directory.json"
+            sdk-channel: "release"
           - id: momentum_release
             label: "Momentum release"
             sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
@@ -43,6 +47,9 @@ jobs:
             label: "Momentum dev"
             sdk-index-url: "https://up.momentum-fw.dev/firmware/directory.json"
             sdk-channel: "dev"
+          - id: momentum_api86
+            label: "Momentum mntm-011 (API 86.0)"
+            sdk-url: "https://github.com/Next-Flip/Momentum-Firmware/releases/download/mntm-011/flipper-z-f7-sdk-mntm-011.zip"
           - id: unleashed_release
             label: "Unleashed release"
             sdk-index-url: "https://up.unleashedflip.com/directory.json"
@@ -51,6 +58,9 @@ jobs:
             label: "Unleashed dev"
             sdk-index-url: "https://up.unleashedflip.com/directory.json"
             sdk-channel: "dev"
+          - id: unleashed_api87
+            label: "Unleashed unlshd-086 (API 87.6)"
+            sdk-url: "https://github.com/DarkFlippers/unleashed-firmware/releases/download/unlshd-086/flipper-z-f7-sdk-unlshd-086.zip"
           - id: doctor_latest
             label: "Doctor FW latest"
             doctor-latest: true
@@ -144,6 +154,63 @@ jobs:
           python3 companion_fap/verify_fap.py \
             --fap "$OUT_FAP" \
             --csv "$CSV_PATH" \
+            --readelf "$READELF_BIN" \
+            --json-out "out_artifact/pp_bridge_${TARGET_ID}.json"
+
+      - name: Upload pp_bridge.fap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pp_bridge_${{ matrix.id }}
+          path: out_artifact/*
+          if-no-files-found: error
+
+  build-bridge-arf:
+    name: "pp_bridge.fap (${{ matrix.label }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: arf_api90
+            label: "Flipper-ARF dev-7e3d1081 (API 90.2)"
+            ref: "dev-7e3d1081"
+          - id: arf_api89
+            label: "Flipper-ARF dev-6958d6ab (API 89.5)"
+            ref: "dev-6958d6ab"
+
+    steps:
+      - name: Checkout browserPP
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout Flipper-ARF firmware (${{ matrix.ref }})
+        uses: actions/checkout@v4
+        with:
+          repository: D4C1-Labs/Flipper-ARF
+          ref: ${{ matrix.ref }}
+          path: arf_fw
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Build pp_bridge.fap with fbt
+        env:
+          TARGET_ID: ${{ matrix.id }}
+        run: |
+          rm -rf arf_fw/applications_user/pp_bridge
+          cp -r repo/companion_fap arf_fw/applications_user/pp_bridge
+          (cd arf_fw && FBT_NO_SYNC=1 ./fbt COMPACT=1 DEBUG=0 fap_pp_bridge)
+          READELF_BIN=$(find arf_fw/toolchain -name "arm-none-eabi-readelf" -type f | head -n 1)
+          if [ -z "$READELF_BIN" ]; then
+            echo "Error: Could not locate arm-none-eabi-readelf in arf_fw/toolchain" >&2
+            exit 1
+          fi
+          mkdir -p out_artifact
+          OUT_FAP="out_artifact/pp_bridge_${TARGET_ID}.fap"
+          cp arf_fw/build/f7-firmware-C/.extapps/pp_bridge.fap "$OUT_FAP"
+          python3 repo/companion_fap/verify_fap.py \
+            --fap "$OUT_FAP" \
+            --csv "arf_fw/targets/f7/api_symbols.csv" \
             --readelf "$READELF_BIN" \
             --json-out "out_artifact/pp_bridge_${TARGET_ID}.json"
 
@@ -283,7 +350,7 @@ jobs:
 
   package-faps:
     name: "Package & Summarize All FAPs"
-    needs: [build-bridge-fap, build-protopirate-fap]
+    needs: [build-bridge-fap, build-bridge-arf, build-protopirate-fap]
     runs-on: ubuntu-latest
     steps:
       - name: Download all FAP artifacts
@@ -295,7 +362,9 @@ jobs:
         run: |
           mkdir -p bundle/pp_bridge bundle/proto_pirate release_assets
           find downloaded_faps -type f -name 'pp_bridge_*.fap' -exec cp {} bundle/pp_bridge/ \;
+          find downloaded_faps -type f -name 'pp_bridge_*.json' -exec cp {} bundle/pp_bridge/ \;
           find downloaded_faps -type f -name 'proto_pirate_*.fap' -exec cp {} bundle/proto_pirate/ \;
+          find downloaded_faps -type f -name 'proto_pirate_*.json' -exec cp {} bundle/proto_pirate/ \;
           find bundle -type f -name '*.fap' -exec cp {} release_assets/ \;
           (cd release_assets && sha256sum *.fap | sort > SHA256SUMS.txt)
           cp release_assets/SHA256SUMS.txt bundle/SHA256SUMS.txt
@@ -343,5 +412,5 @@ jobs:
           else
             gh release create "$TAG" release_assets/* \
               --title "Flipper Zero FAPs ($TAG)" \
-              --notes "Automated uFBT builds of \`pp_bridge.fap\` and \`proto_pirate.fap\` for Momentum FW, Unleashed FW, and The Doctor's Firmware (verified against each SDK's \`api_symbols.csv\`)."
+              --notes "Automated uFBT/fbt builds of \`pp_bridge.fap\` and \`proto_pirate.fap\` for Official FW, Flipper-ARF, Momentum FW, Unleashed FW, and The Doctor's Firmware (verified against each SDK's \`api_symbols.csv\`)."
           fi

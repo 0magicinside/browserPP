@@ -67,6 +67,8 @@ class FakeHackRfUsbDevice {
     this.opened = false;
     this.claimed = false;
     this.failClaimWithSecurityError = false;
+    this.rejectLnaGain = false;
+    this.txTransferMode = "ok"; // "ok" | "stall" | "throw"
 
     this.boardId = boardId;
     this.versionStr = "2024.02.1";
@@ -229,6 +231,10 @@ class FakeHackRfUsbDevice {
         return { status: "ok", data: new DataView(buf, 0, 4) };
 
       case HACKRF_VENDOR_REQUEST.SET_LNA_GAIN:
+        if (this.rejectLnaGain) {
+          u8[0] = 0;
+          return { status: "ok", data: new DataView(buf, 0, 1) };
+        }
         this.lnaGain = setup.index;
         u8[0] = setup.index <= 40 && setup.index % 8 === 0 ? 1 : 0;
         return { status: "ok", data: new DataView(buf, 0, 1) };
@@ -267,6 +273,12 @@ class FakeHackRfUsbDevice {
     assert.equal(ep, HACKRF_ENDPOINTS.TX_OUT);
     const bytes = new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength ?? data.length);
     assert.equal(bytes.length % 512, 0, "libhackrf requires TX USB bulk transfers padded to 512 bytes");
+    if (this.txTransferMode === "throw") {
+      throw new Error("NetworkError: USB bulk OUT transfer failed");
+    }
+    if (this.txTransferMode === "stall") {
+      return { status: "stall", bytesWritten: 0 };
+    }
     this.txTransfers.push(new Int8Array(bytes));
     return { status: "ok", bytesWritten: bytes.length };
   }
@@ -532,6 +544,75 @@ async function runDriverAndManagerIntegrationTests() {
     assert.equal(stallRadio.antennaPower, false);
     await stallRadio.disconnect();
     assert.equal(stallRadio.rxInflight.size, 0);
+  }
+
+  // 4. Regression: connect() init failure must close device & reset connected=false so retry works
+  {
+    const failInitDev = new FakeHackRfUsbDevice();
+    failInitDev.rejectLnaGain = true;
+    const states = [];
+    const r = new HackRfWebUsbRadio({ onState: (s) => states.push(s) });
+    await assert.rejects(() => r.connect(failInitDev), /rejected LNA gain/i);
+    assert.equal(r.connected, false, "Failed connect() init must reset connected=false");
+    assert.equal(r.device, null, "Failed connect() init must clear device reference");
+    assert.equal(failInitDev.opened, false, "Failed connect() init must close USB device");
+    assert.equal(failInitDev.claimed, false, "Failed connect() init must release USB interface");
+
+    // Subsequent connect() after recovery must succeed cleanly
+    failInitDev.rejectLnaGain = false;
+    await r.connect(failInitDev);
+    assert.equal(r.connected, true);
+
+    // 5. Regression: setGainConfig() rejection rolls back LNA/VGA and still emits state update
+    const stateCountBefore = states.length;
+    failInitDev.rejectLnaGain = true;
+    await assert.rejects(() => r.setGainConfig({ lnaGain: 40, vgaGain: 50 }), /rejected LNA gain/i);
+    assert.equal(r.lnaGain, 24, "Rejected gain must roll back lnaGain");
+    assert.equal(r.vgaGain, 30, "Rejected gain must roll back vgaGain");
+    assert.ok(states.length > stateCountBefore, "setGainConfig() rejection must still emit state for UI sync");
+    failInitDev.rejectLnaGain = false;
+
+    // 6. RF-safety regression: transmitSub() MUST always switch HackRF OFF on transferOut throw OR stall
+    for (const failMode of ["throw", "stall"]) {
+      failInitDev.txTransferMode = failMode;
+      await assert.rejects(
+        () =>
+          r.transmitSub({
+            freqHz: 433920000,
+            presetName: "AM650",
+            levels: [1, 0],
+            durs: [500, 500],
+          }),
+        /transfer failed|stall/i
+      );
+      assert.equal(
+        failInitDev.transceiverMode,
+        HACKRF_TRANSCEIVER_MODE.OFF,
+        `HackRF MUST return to TRANSCEIVER_MODE_OFF on TX ${failMode} (never stuck transmitting!)`
+      );
+      assert.equal(r.mode, "idle");
+    }
+    failInitDev.txTransferMode = "ok";
+    await r.disconnect();
+  }
+
+  // 7. Regression: long RAW pulse streams with sub-sample rounding must never clip final pulses
+  {
+    const n = 20000; // 20,000 short 1us pulses at 2 MSPS (2 samples each) + 1 final 500us HIGH pulse
+    const lvls = new Uint8Array(n + 1);
+    const durs = new Uint32Array(n + 1);
+    for (let i = 0; i < n; i++) {
+      lvls[i] = 0;
+      durs[i] = 1; // 1us -> 2 samples, exact pre-sum prevents any clipping
+    }
+    lvls[n] = 1;
+    durs[n] = 500; // final 500us HIGH pulse -> 1000 samples starting at sample 40,000 (byte 80,000)
+    const iq = synthesizeSubGhzIq({ presetName: "AM650", levels: lvls, durs });
+    assert.ok(iq.length >= (n * 2 + 1000) * 2);
+    // Check midpoint of the final 500us HIGH pulse is actually modulated (non-zero IQ), not clipped!
+    const midByte = (n * 2 + 500) * 2;
+    const midMag = Math.hypot(iq[midByte], iq[midByte + 1]);
+    assert.ok(midMag > 50, `Final pulse in 20,001-pulse stream must not be clipped (got |IQ|=${midMag.toFixed(1)})`);
   }
 }
 

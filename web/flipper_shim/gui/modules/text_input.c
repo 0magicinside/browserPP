@@ -297,24 +297,27 @@ bool pp_text_input_is_active(void) {
 }
 
 void pp_text_input_inject_char(char ch) {
-    if(!g_active_text_input) return;
-    TextInputModel* m = (TextInputModel*)view_get_model(g_active_text_input->view);
+    TextInput* ti = g_active_text_input;
+    if(!ti) return;
+    TextInputModel* m = (TextInputModel*)view_get_model(ti->view);
     if(ch >= 0x20 && ch <= 0x7E) {
         ti_type_char(m, ch);
-        view_commit_model(g_active_text_input->view, true);
+        view_commit_model(ti->view, true);
     }
 }
 
 void pp_text_input_inject_backspace(void) {
-    if(!g_active_text_input) return;
-    TextInputModel* m = (TextInputModel*)view_get_model(g_active_text_input->view);
+    TextInput* ti = g_active_text_input;
+    if(!ti) return;
+    TextInputModel* m = (TextInputModel*)view_get_model(ti->view);
     ti_backspace(m);
-    view_commit_model(g_active_text_input->view, true);
+    view_commit_model(ti->view, true);
 }
 
 void pp_text_input_inject_submit(void) {
-    if(!g_active_text_input) return;
-    TextInputModel* m = (TextInputModel*)view_get_model(g_active_text_input->view);
-    ti_try_submit(g_active_text_input, m);
-    view_commit_model(g_active_text_input->view, true);
+    TextInput* ti = g_active_text_input;
+    if(!ti) return;
+    TextInputModel* m = (TextInputModel*)view_get_model(ti->view);
+    ti_try_submit(ti, m);
+    view_commit_model(ti->view, true);
 }
