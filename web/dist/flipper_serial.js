@@ -336,70 +336,72 @@ export class FlipperSerialRadio {
       await port.open({ baudRate: 230400, bufferSize: 65536 });
 
       this.port = port;
-      this.writer = port.writable.getWriter();
-      this.reader = port.readable.getReader();
-      this.connected = true;
-      this.mode = "idle";
-      this.bridgeActive = false;
-      this.bridgeVersion = 0;
-      this.bridgeVariant = "";
-      this.bridgeKsAbi = "";
-      this.sessionActive = false;
-      this._sessionCmdWaiter = null;
-      this._sessionLineBuf = "";
-      this._ksCollect = null;
-      this.lastRssi = -108.0;
-      this.lastPresetLabel = "";
-      this.rxLineAccum = "";
-      this.rxTokenTail = "";
-      this.rxBatch = [];
-      this.pulseCount = 0;
-      this.overrunCount = 0;
-      this.deviceInfo = {};
-
-      if (port.addEventListener) {
-        port.addEventListener("disconnect", this._onDisconnectBound);
-      }
-
-      this.readLoopPromise = this._readLoop();
-      this._emitState();
-
-      // Wake CLI prompt cleanly (Ctrl+C + Enter) - arm waiter BEFORE writing bytes
       try {
-        const wakeP = this._waitForText(/(?:^|\n)>:\s*$/, 1500);
-        await this._writeBytes(new Uint8Array([0x03, 0x0d]));
-        await wakeP;
-      } catch {
-        // Send another Enter once if Flipper console was asleep
-        const retryP = this._waitForText(/(?:^|\n)>:\s*$/, 1500);
-        await this._writeBytes(utf8Enc.encode("\r"));
-        await retryP;
-      }
+        this.writer = port.writable.getWriter();
+        this.reader = port.readable.getReader();
+        this.connected = true;
+        this.mode = "idle";
+        this.bridgeActive = false;
+        this.bridgeVersion = 0;
+        this.bridgeVariant = "";
+        this.bridgeKsAbi = "";
+        this.sessionActive = false;
+        this._sessionCmdWaiter = null;
+        this._sessionLineBuf = "";
+        this._ksCollect = null;
+        this.lastRssi = -108.0;
+        this.lastPresetLabel = "";
+        this.rxLineAccum = "";
+        this.rxTokenTail = "";
+        this.rxBatch = [];
+        this.pulseCount = 0;
+        this.overrunCount = 0;
+        this.deviceInfo = {};
 
-      // Probe hardware & firmware details cleanly without failing if format differs
-      try {
-        const out = await this._sendCommandRaw("info device", 1500);
-        const info = {};
-        for (const line of out.split(/\r?\n/)) {
-          const m = line.match(/^\s*([a-z0-9_.]+)\s*:\s*(.+)\s*$/i);
-          if (m) info[m[1]] = m[2].trim();
+        if (port.addEventListener) {
+          port.addEventListener("disconnect", this._onDisconnectBound);
         }
-        this.deviceInfo = info;
-        this.onDeviceInfo(info);
-        const name = info.hardware_name || info.hardware_model || "Flipper Zero";
-        const fw = info.firmware_version || info.firmware_origin_fork || "";
-        const sel = selectBridgeFapVariant(info);
-        this._log(`Connected via Web Serial: ${name}${fw ? ` (${fw})` : ""} · ${sel.detectedSummary}`);
-      } catch {
-        this._log("Connected to Flipper CLI via Web Serial (230400 baud)");
-      }
 
-      if (opts.probeBridge !== false) {
-        await this._probeBridgeUnlocked();
-      }
+        this.readLoopPromise = this._readLoop();
+        this._emitState();
 
-      this._emitState();
-      return this.deviceInfo;
+        // Wake CLI prompt cleanly (Ctrl+C + Enter) - arm waiter BEFORE writing bytes
+        const wakeTimeoutMs = opts.wakeTimeoutMs || 1500;
+        try {
+          await this._writeAndWait(new Uint8Array([0x03, 0x0d]), /(?:^|\n)>:\s*$/, wakeTimeoutMs);
+        } catch {
+          // Send another Enter once if Flipper console was asleep
+          await this._writeAndWait(utf8Enc.encode("\r"), /(?:^|\n)>:\s*$/, wakeTimeoutMs);
+        }
+
+        // Probe hardware & firmware details cleanly without failing if format differs
+        try {
+          const out = await this._sendCommandRaw("info device", 1500);
+          const info = {};
+          for (const line of out.split(/\r?\n/)) {
+            const m = line.match(/^\s*([a-z0-9_.]+)\s*:\s*(.+)\s*$/i);
+            if (m) info[m[1]] = m[2].trim();
+          }
+          this.deviceInfo = info;
+          this.onDeviceInfo(info);
+          const name = info.hardware_name || info.hardware_model || "Flipper Zero";
+          const fw = info.firmware_version || info.firmware_origin_fork || "";
+          const sel = selectBridgeFapVariant(info);
+          this._log(`Connected via Web Serial: ${name}${fw ? ` (${fw})` : ""} · ${sel.detectedSummary}`);
+        } catch {
+          this._log("Connected to Flipper CLI via Web Serial (230400 baud)");
+        }
+
+        if (opts.probeBridge !== false) {
+          await this._probeBridgeUnlocked();
+        }
+
+        this._emitState();
+        return this.deviceInfo;
+      } catch (err) {
+        await this._forceCleanup();
+        throw err;
+      }
     });
   }
 
@@ -506,6 +508,12 @@ export class FlipperSerialRadio {
         reject(new Error("Not connected"));
         return;
       }
+      if (this.waiter) {
+        clearTimeout(this.waiter.timer);
+        const prev = this.waiter;
+        this.waiter = null;
+        prev.reject(new Error("Superseded by newer serial command"));
+      }
       const check =
         typeof regexOrFn === "function" ? regexOrFn : (buf) => regexOrFn.test(buf);
 
@@ -519,10 +527,29 @@ export class FlipperSerialRadio {
     });
   }
 
-  async _sendCommandRaw(cmd, timeoutMs = 2500) {
-    const p = this._waitForText(/(?:^|\n)>:\s*$/, timeoutMs);
-    await this._writeBytes(utf8Enc.encode(cmd + "\r"));
+  async _writeAndWait(bytes, regexOrFn, timeoutMs = 2000) {
+    if (!this.connected) throw new Error("Not connected");
+    const p = this._waitForText(regexOrFn, timeoutMs);
+    const armedWaiter = this.waiter;
+    try {
+      await this._writeBytes(bytes);
+    } catch (err) {
+      if (this.waiter === armedWaiter && armedWaiter) {
+        clearTimeout(armedWaiter.timer);
+        this.waiter = null;
+      }
+      p.catch(() => {});
+      throw err;
+    }
     return await p;
+  }
+
+  async _sendCommandRaw(cmd, timeoutMs = 2500) {
+    return await this._writeAndWait(
+      utf8Enc.encode(cmd + "\r"),
+      /(?:^|\n)>:\s*$/,
+      timeoutMs
+    );
   }
 
   _sendSessionCmd(cmd, timeoutMs = 3000) {
@@ -627,16 +654,20 @@ export class FlipperSerialRadio {
         throw new Error("ProtoPirate Bridge .fap is not active on Flipper Zero");
       }
     }
-    const waitP = this._waitForText((buf) => {
-      const clean = stripAnsi(buf);
-      return (
-        /(?:^|\n)OK SESSION \d+\r?\n/.test(clean) ||
-        /(?:^|\n)ERR [^\r\n]+\r?\n/.test(clean) ||
-        /(?:^|\n)>:\s*$/.test(clean)
-      );
-    }, 2500);
-    await this._writeBytes(utf8Enc.encode("pp_bridge session\r"));
-    const clean = stripAnsi(await waitP);
+    const clean = stripAnsi(
+      await this._writeAndWait(
+        utf8Enc.encode("pp_bridge session\r"),
+        (buf) => {
+          const c = stripAnsi(buf);
+          return (
+            /(?:^|\n)OK SESSION \d+\r?\n/.test(c) ||
+            /(?:^|\n)ERR [^\r\n]+\r?\n/.test(c) ||
+            /(?:^|\n)>:\s*$/.test(c)
+          );
+        },
+        2500
+      )
+    );
     const m = clean.match(/(?:^|\n)OK SESSION (\d+)\r?\n([\s\S]*)$/);
     if (!m) {
       throw new Error(`Failed to open Bridge session: ${clean.trim()}`);
@@ -664,14 +695,10 @@ export class FlipperSerialRadio {
     this.sessionActive = false;
     this._sessionLineBuf = "";
     try {
-      const p = this._waitForText(/(?:^|\n)>:\s*$/, 2000);
-      await this._writeBytes(utf8Enc.encode("QUIT\r"));
-      await p;
+      await this._writeAndWait(utf8Enc.encode("QUIT\r"), /(?:^|\n)>:\s*$/, 2000);
     } catch {
       try {
-        const p2 = this._waitForText(/(?:^|\n)>:\s*$/, 1200);
-        await this._writeBytes(new Uint8Array([0x03]));
-        await p2;
+        await this._writeAndWait(new Uint8Array([0x03]), /(?:^|\n)>:\s*$/, 1200);
       } catch {
         // ignore
       }
@@ -699,37 +726,55 @@ export class FlipperSerialRadio {
     let usedFallback = false;
     for (let off = 0; off < dataBytes.length; off += 256) {
       const chunk = dataBytes.subarray(off, Math.min(dataBytes.length, off + 256));
-      const readyOrErr = this._waitForText((buf) => {
-        const c = stripAnsi(buf);
-        return /ready/i.test(c) || /usage|unknown|error/i.test(c) || /(?:^|\n)>:\s*$/.test(c);
-      }, 1500);
-      await this._writeBytes(utf8Enc.encode(`storage write_chunk ${filePath} ${chunk.length}\r`));
-      const ans = stripAnsi(await readyOrErr);
+      const ans = stripAnsi(
+        await this._writeAndWait(
+          utf8Enc.encode(`storage write_chunk ${filePath} ${chunk.length}\r`),
+          (buf) => {
+            const c = stripAnsi(buf);
+            return /ready/i.test(c) || /usage|unknown|error/i.test(c) || /(?:^|\n)>:\s*$/.test(c);
+          },
+          1500
+        )
+      );
       if (!/ready/i.test(ans)) {
-        usedFallback = true;
-        await this._sendCommandRaw(`storage remove ${filePath}`, 1200).catch(() => "");
-        break;
+        if (off === 0 && !/^\s*ERR\b/.test(ans) && /unknown|usage/i.test(ans)) {
+          usedFallback = true;
+          await this._sendCommandRaw(`storage remove ${filePath}`, 1200).catch(() => "");
+          break;
+        }
+        throw new Error(`Flipper storage write_chunk failed for ${filePath}: ${ans.trim()}`);
       }
-      const donePrompt = this._waitForText(/(?:^|\n)>:\s*$/, 3000);
-      await this._writeBytes(chunk);
-      await donePrompt;
+      const doneOut = stripAnsi(await this._writeAndWait(chunk, /(?:^|\n)>:\s*$/, 3000));
+      if (/storage error|error:|failed/i.test(doneOut)) {
+        throw new Error(`Flipper storage write error for ${filePath}: ${doneOut.trim()}`);
+      }
       if (onProgress) {
         onProgress(Math.min(dataBytes.length, off + chunk.length), dataBytes.length);
       }
     }
 
     if (usedFallback) {
-      const writePrompt = this._waitForText(/write|ctrl\+c/i, 1200).catch(() => "");
-      await this._writeBytes(utf8Enc.encode(`storage write ${filePath}\r`));
-      await writePrompt;
+      if (dataBytes.includes(0x03)) {
+        throw new Error(
+          `Flipper firmware lacks "storage write_chunk"; cannot safely upload binary file ${filePath} via text-only "storage write"`
+        );
+      }
+      await this._writeAndWait(
+        utf8Enc.encode(`storage write ${filePath}\r`),
+        /write|ctrl\+c/i,
+        1200
+      ).catch(() => "");
       for (let off = 0; off < dataBytes.length; off += 128) {
         const end = Math.min(dataBytes.length, off + 128);
         await this._writeBytes(dataBytes.subarray(off, end));
         if (onProgress) onProgress(end, dataBytes.length);
       }
-      const finishPrompt = this._waitForText(/(?:^|\n)>:\s*$/, 3000);
-      await this._writeBytes(new Uint8Array([0x03]));
-      await finishPrompt;
+      const finishOut = stripAnsi(
+        await this._writeAndWait(new Uint8Array([0x03]), /(?:^|\n)>:\s*$/, 3000)
+      );
+      if (/storage error|error:|failed/i.test(finishOut)) {
+        throw new Error(`Flipper storage write failed for ${filePath}: ${finishOut.trim()}`);
+      }
     }
   }
 
@@ -759,7 +804,7 @@ export class FlipperSerialRadio {
     if (upper === "GFSK9" || raw === "FuriHalSubGhzPresetGFSK9_99KbAsync") {
       return { token: "GFSK9", label: "GFSK9", legacyName: "FuriHalSubGhzPresetGFSK9_99KbAsync", customHex: "" };
     }
-    if (cleanHex.length >= 20 && (upper === "CUSTOM" || raw === "FuriHalSubGhzPresetCustom" || upper !== "")) {
+    if (cleanHex.length >= 20) {
       return {
         token: `CUSTOM ${cleanHex}`,
         label: raw || "CUSTOM",
@@ -1131,8 +1176,9 @@ export class FlipperSerialRadio {
 
     // Monitor startup lines for immediate CLI errors (app open / bad preset / unsupported freq),
     // while allowing quiet firmwares that emit no startup banner until RF pulses arrive.
+    let quietTimer = null;
+    let armedWaiter = null;
     const startPromise = new Promise((resolve, reject) => {
-      let quietTimer = null;
       const waitP = this._waitForText((buf) => {
         const low = buf.toLowerCase();
         if (
@@ -1151,10 +1197,11 @@ export class FlipperSerialRadio {
         if (/(?:^|\n)>:\s*$/.test(buf) && buf.length > cmd.length) return true;
         return false;
       }, 1500);
+      armedWaiter = this.waiter;
 
       quietTimer = setTimeout(() => {
         const w = this.waiter;
-        if (w) {
+        if (w && w === armedWaiter) {
           const buf = w.buf;
           clearTimeout(w.timer);
           this.waiter = null;
@@ -1174,7 +1221,19 @@ export class FlipperSerialRadio {
       );
     });
 
-    await this._writeBytes(utf8Enc.encode(cmd + "\r"));
+    try {
+      await this._writeBytes(utf8Enc.encode(cmd + "\r"));
+    } catch (err) {
+      clearTimeout(quietTimer);
+      if (this.waiter === armedWaiter && armedWaiter) {
+        clearTimeout(armedWaiter.timer);
+        this.waiter = null;
+      }
+      startPromise.catch(() => {});
+      this.mode = "idle";
+      this._emitState();
+      throw err;
+    }
 
     const resp = await startPromise;
     const clean = stripAnsi(resp);
@@ -1231,11 +1290,9 @@ export class FlipperSerialRadio {
     this._flushPulseBatch();
     this.mode = "cmd";
     try {
-      const waitPrompt = this._waitForText(/(?:^|\n)>:\s*$/, 1500);
-      await this._writeBytes(new Uint8Array([0x03]));
-      await waitPrompt;
+      await this._writeAndWait(new Uint8Array([0x03]), /(?:^|\n)>:\s*$/, 1500);
     } catch {
-      await this._writeBytes(utf8Enc.encode("\r"));
+      await this._writeBytes(utf8Enc.encode("\r")).catch(() => {});
     } finally {
       this.mode = "idle";
       this.rxTokenTail = "";
@@ -1272,7 +1329,7 @@ export class FlipperSerialRadio {
           if (d > 0) signed.push(levels[i] ? d : -d);
         }
         if (signed.length === 0) {
-          this.mode = wasBridgeRx ? "rx_bridge" : "idle";
+          this.mode = wasBridgeRx && this.connected && this.sessionActive ? "rx_bridge" : "idle";
           this._emitState();
           throw new Error("No TX pulses to send");
         }
@@ -1289,9 +1346,36 @@ export class FlipperSerialRadio {
               `TX_BEGIN ${Math.round(freqHz || 433920000)} ${extDevice ? 1 : 0} ${txRepeat} ${spec.token}`,
               3000
             );
-            for (let i = 0; i < signed.length; i += 48) {
-              const chunk = signed.slice(i, i + 48);
-              await this._sendSessionCmd(`TX_DATA ${chunk.join(" ")}`, 3000);
+            let chunkSize = 48;
+            let sent = 0;
+            let bridgeAccepted = 0;
+            while (sent < signed.length) {
+              let n = Math.min(chunkSize, signed.length - sent);
+              let payload = signed.slice(sent, sent + n).join(" ");
+              while (n > 1 && payload.length > 700) {
+                n = Math.max(1, Math.floor(n / 2));
+                payload = signed.slice(sent, sent + n).join(" ");
+              }
+              const chunkRes = await this._sendSessionCmd(`TX_DATA ${payload}`, 3000);
+              const mChunk = chunkRes.match(/^OK\s+TX_CHUNK\s+(\d+)/i);
+              if (mChunk) {
+                const totalAccepted = parseInt(mChunk[1], 10);
+                const delta = totalAccepted - bridgeAccepted;
+                if (delta <= 0 || delta > n) {
+                  throw new Error(
+                    `Flipper Bridge TX_DATA count mismatch at pulse ${sent} (sent ${n}, accepted ${delta}: ${chunkRes})`
+                  );
+                }
+                bridgeAccepted = totalAccepted;
+                sent += delta;
+                if (delta < n) {
+                  // Backward-compatible fallback for older v2 bridge .fap builds with argv[8] (7 pulses/line)
+                  chunkSize = Math.max(1, delta);
+                }
+              } else {
+                sent += n;
+                bridgeAccepted += n;
+              }
             }
             const res = await this._sendSessionCmd("TX_COMMIT", 16000);
             this._log(
@@ -1324,7 +1408,7 @@ export class FlipperSerialRadio {
             return res;
           }
         } finally {
-          this.mode = wasBridgeRx ? "rx_bridge" : "idle";
+          this.mode = wasBridgeRx && this.connected && this.sessionActive ? "rx_bridge" : "idle";
           this._emitState();
         }
       }
@@ -1367,7 +1451,7 @@ export class FlipperSerialRadio {
           throw new Error(txOut.trim().split(/\r?\n/).filter((l) => !l.startsWith(">:")).join(" | "));
         }
         this._log(
-          `Flipper TX sent ${durs.length} pulses @ ${(freqHz / 1e6).toFixed(2)} MHz (${presetName})`
+          `Flipper TX sent ${durs.length} pulses @ ${((freqHz || 433920000) / 1e6).toFixed(2)} MHz (${presetName || "AM650"})`
         );
         return txOut;
       } finally {

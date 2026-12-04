@@ -800,7 +800,7 @@ class ProtoPiratesHost {
     }
     const clearRamBtn = document.getElementById("btn-ks-clear-ram");
     if (clearRamBtn) {
-      clearRamBtn.disabled = !(this.lastKsCount > 0 || this.lastVagKeysCount > 0);
+      clearRamBtn.disabled = !(ksSrc === "flipper-ram" || this.lastVagKeysCount > 0);
     }
 
     // TX Waveform Update
@@ -1014,6 +1014,29 @@ class ProtoPiratesHost {
     document.getElementById("bf-badge").classList.add("is-live");
     document.getElementById("btn-bf-cancel").disabled = false;
 
+    const failWorker = (errMsg) => {
+      if (this.bfWorker !== worker) return;
+      const failedJobId = this.bfActiveJobId;
+      worker.terminate();
+      this.bfWorker = null;
+      this.bfActiveJobId = 0;
+      if (this.ex && this.ex.pp_bf_cancel && failedJobId) {
+        this.ex.pp_bf_cancel(failedJobId);
+      }
+      document.getElementById("bf-badge").textContent = "Error";
+      document.getElementById("bf-badge").classList.remove("is-live");
+      document.getElementById("bf-details").textContent = `Worker error: ${errMsg}`;
+      document.getElementById("btn-bf-cancel").disabled = true;
+    };
+
+    worker.addEventListener("error", (ev) => {
+      failWorker(ev?.message || "Uncaught worker error");
+    });
+
+    worker.addEventListener("messageerror", () => {
+      failWorker("Worker message deserialization failed");
+    });
+
     worker.addEventListener("message", (ev) => {
       const m = ev.data;
       if (!m || m.jobId !== this.bfActiveJobId) return;
@@ -1035,13 +1058,7 @@ class ProtoPiratesHost {
         this.bfWorker = null;
         this.bfActiveJobId = 0;
       } else if (m.type === "error") {
-        document.getElementById("bf-badge").textContent = "Error";
-        document.getElementById("bf-badge").classList.remove("is-live");
-        document.getElementById("bf-details").textContent = `Worker error: ${m.error}`;
-        document.getElementById("btn-bf-cancel").disabled = true;
-        worker.terminate();
-        this.bfWorker = null;
-        this.bfActiveJobId = 0;
+        failWorker(m.error || "Unknown error");
       }
     });
 
@@ -1881,8 +1898,15 @@ class ProtoPiratesHost {
         }, 480);
       });
 
-      btn.addEventListener("pointerup", () => releasePress(true));
-      btn.addEventListener("pointercancel", () => releasePress(false));
+      btn.addEventListener("pointerup", (ev) => {
+        if (ev.pointerId !== activePointer) return;
+        releasePress(true);
+      });
+      btn.addEventListener("pointercancel", (ev) => {
+        if (ev.pointerId !== activePointer) return;
+        releasePress(false);
+      });
+      window.addEventListener("blur", () => releasePress(false));
     });
 
     // Global Keyboard Mapping + Direct TextInput
@@ -1897,6 +1921,18 @@ class ProtoPiratesHost {
       Escape: KEY_BACK,
     };
     const heldKeys = new Map();
+    const releaseAllHeldKeys = () => {
+      for (const state of heldKeys.values()) {
+        clearTimeout(state.holdTimer);
+        clearInterval(state.repeatTimer);
+        this.ex.pp_input(state.key, TYPE_RELEASE);
+      }
+      heldKeys.clear();
+    };
+    window.addEventListener("blur", releaseAllHeldKeys);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) releaseAllHeldKeys();
+    });
 
     window.addEventListener("keydown", (ev) => {
       this.ensureAudio();
@@ -2249,19 +2285,21 @@ class ProtoPiratesHost {
 
     document.getElementById("btn-vfs-reset").addEventListener("click", async () => {
       this.stopActiveBfWorker("Idle", "No active bruteforce job.", false);
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
       const files = this.vfsList("/ext").filter((it) => !it.dir && !it.ro);
       for (const f of files) this.vfsDelete(f.path);
       if (this.ex && this.ex.pp_vfs_clear_custom_keystore) {
         this.ex.pp_vfs_clear_custom_keystore();
       }
       await idbReplaceAll(this.db, []);
-      this.ex.pp_init(Math.floor(performance.now()), Date.now());
-      this.lastTxGen = -1;
       if (this.serialPulsePtr && this.ex && this.ex.pp_free) {
         this.ex.pp_free(this.serialPulsePtr);
       }
       this.serialPulsePtr = 0;
       this.serialPulseCapInts = 0;
+      this.ex.pp_init(Math.floor(performance.now()), Date.now());
+      this.lastTxGen = -1;
       this.refreshVfsList();
       this.pollTelemetry(true);
       this.appendConsole("[I][VFS] Wiped /ext and rebooted firmware\n");

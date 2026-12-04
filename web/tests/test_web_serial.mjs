@@ -35,6 +35,10 @@ export class FakeFlipperSerialPort {
     this.legacyStorageOnly = false;
     this.regionLockError = false;
     this.quietRxStart = false;
+    this.silentCli = false;
+    this.maxTxDataTokens = Infinity;
+    this.stallTxData = false;
+    this.exitOnTxData = false;
     this.infoDeviceText =
       "hardware_name: ProtoTestFlipper\r\n" +
       "hardware_model: Flipper Zero\r\n" +
@@ -127,6 +131,7 @@ export class FakeFlipperSerialPort {
   }
 
   _handleIncomingBytes(bytes) {
+    if (this.silentCli) return;
     for (let i = 0; i < bytes.length; i++) {
       const b = bytes[i];
       if (this.mode === "write_chunk") {
@@ -232,8 +237,16 @@ export class FakeFlipperSerialPort {
       return;
     }
     if (cmd === "TX_DATA") {
-      for (let i = 1; i < args.length; i++) {
-        this.bridgeTxPending.pulses.push(Number(args[i]));
+      if (this.exitOnTxData) {
+        this.exitOnTxData = false;
+        this.emitBridgeExit();
+        return;
+      }
+      if (!this.stallTxData) {
+        const limit = Math.min(args.length, 1 + this.maxTxDataTokens);
+        for (let i = 1; i < limit; i++) {
+          this.bridgeTxPending.pulses.push(Number(args[i]));
+        }
       }
       this.emitSerialText(`OK TX_CHUNK ${this.bridgeTxPending.pulses.length}\r\n`);
       return;
@@ -832,9 +845,8 @@ async function runMultiFirmwareBridgeTests() {
   assert.equal(arfRepeat.installed, false, "Matching .variant and size must skip duplicate upload");
 
   // API Mismatch loader error propagation
-  arfPort.bridgeLoaded = false;
-  arfRadio.bridgeActive = false;
-  arfRadio.sessionActive = false;
+  arfPort.emitBridgeExit();
+  await sleep(20);
   arfPort.loaderErrorOutput = "API Mismatch: App Too Old";
   await assert.rejects(
     () => arfRadio.installAndLaunchBridge({ bytes: ofwBytes, variant: "ofw_api88" }, { force: true }),
@@ -881,6 +893,123 @@ async function runMultiFirmwareBridgeTests() {
   console.log("=== ALL MULTI-FIRMWARE .FAP TESTS PASSED! ===");
 }
 
+async function runReliabilityRegressionTests() {
+  console.log("=== Testing FlipperSerialRadio Reliability & TX_DATA Regression Guards ===");
+
+  const distDir = path.resolve(import.meta.dirname, "../dist");
+  const realFapBytes = new Uint8Array(fs.readFileSync(path.join(distDir, "pp_bridge.fap")));
+  assert.ok(realFapBytes.includes(0x03), "Real ELF .fap must contain 0x03 bytes for binary fallback guard test");
+
+  // 1. connect() CLI wake failure must cleanly unlock & close port so subsequent connect() succeeds
+  const silentPort = new FakeFlipperSerialPort();
+  silentPort.silentCli = true;
+  const radio = new FlipperSerialRadio();
+  await assert.rejects(() => radio.connect(silentPort, { wakeTimeoutMs: 60 }), /timeout/i);
+  assert.equal(radio.connected, false, "Failed connect() must reset connected=false");
+  assert.equal(radio.port, null, "Failed connect() must release port reference");
+  assert.equal(silentPort.closed, true, "Failed connect() must close underlying serial port");
+
+  // Subsequent connect() on healthy port must work cleanly
+  const port = new FakeFlipperSerialPort();
+  await radio.connect(port);
+  assert.equal(radio.connected, true);
+
+  // 2. _resolvePresetSpec("", customHex) must resolve to CUSTOM rather than silently dropping hex
+  const hondaHex = "020D034708320B06153514001300120011321067181819161D921C401B0320FB22102156000000C0000000000000";
+  const resolvedEmptyPreset = radio._resolvePresetSpec("", hondaHex);
+  assert.equal(resolvedEmptyPreset.token, `CUSTOM ${hondaHex}`);
+  assert.equal(resolvedEmptyPreset.customHex, hondaHex);
+
+  // 3. Binary .fap upload must refuse text-only `storage write` fallback when bytes contain 0x03
+  port.legacyStorageOnly = true;
+  await assert.rejects(
+    () => radio.installAndLaunchBridge(realFapBytes, { force: true }),
+    /storage write_chunk|binary/i
+  );
+  assert.equal(port.vfs.has("/ext/apps/Sub-GHz/pp_bridge.fap"), false, "Must not write truncated binary .fap via storage write");
+  port.legacyStorageOnly = false;
+
+  // 4. Bridge TX_DATA full 48-pulse streaming vs legacy argv[8] 7-pulse adaptive fallback
+  await radio.installAndLaunchBridge(realFapBytes);
+  await radio.startRx(433920000, { customPreset: "AM650" });
+
+  // Build 100 distinct pulse timings (50 HIGH/LOW pairs, ends LOW so no extra -10000 appended)
+  const levels = new Uint8Array(100);
+  const durs = new Uint32Array(100);
+  const expectedSigned = [];
+  for (let i = 0; i < 100; i++) {
+    levels[i] = i % 2 === 0 ? 1 : 0;
+    durs[i] = 200 + i * 7;
+    expectedSigned.push(levels[i] ? durs[i] : -durs[i]);
+  }
+
+  // 4a. Full bridge (48 pulses/line): 100 pulses -> 3 TX_DATA commands (48 + 48 + 4)
+  port.maxTxDataTokens = Infinity;
+  const logStartFull = port.sessionLog.length;
+  await radio.transmitSub({
+    freqHz: 433920000,
+    presetName: "AM650",
+    levels,
+    durs,
+    repeat: 1,
+  });
+  const fullTxDataLines = port.sessionLog.slice(logStartFull).filter((l) => l.startsWith("TX_DATA "));
+  assert.equal(fullTxDataLines.length, 3, "Full bridge should stream 100 pulses in 3 TX_DATA lines (48+48+4)");
+  assert.deepEqual(port.txHistory.at(-1).pulses, expectedSigned, "All 100 pulses must match verbatim");
+
+  // 4b. Legacy argv[8] bridge (max 7 pulses/line): must adapt automatically and deliver ALL 100 pulses intact!
+  port.maxTxDataTokens = 7;
+  const logStartLegacy = port.sessionLog.length;
+  await radio.transmitSub({
+    freqHz: 433920000,
+    presetName: "AM650",
+    levels,
+    durs,
+    repeat: 1,
+  });
+  const legacyTxDataLines = port.sessionLog.slice(logStartLegacy).filter((l) => l.startsWith("TX_DATA "));
+  assert.ok(legacyTxDataLines.length >= 15, "Legacy argv[8] bridge must adapt to 7 pulses/line");
+  assert.deepEqual(
+    port.txHistory.at(-1).pulses,
+    expectedSigned,
+    "Adaptive TX_DATA chunking must preserve 100% of pulses even against legacy argv[8] bridge .fap"
+  );
+  port.maxTxDataTokens = Infinity;
+
+  // 4c. Stalled bridge returning zero progress must throw instead of silently transmitting broken RF
+  port.stallTxData = true;
+  await assert.rejects(
+    () =>
+      radio.transmitSub({
+        freqHz: 433920000,
+        presetName: "AM650",
+        levels: new Uint8Array([1, 0]),
+        durs: new Uint32Array([400, 400]),
+      }),
+    /TX_DATA count mismatch/i
+  );
+  port.stallTxData = false;
+  assert.equal(radio.mode, "rx_bridge", "Mode recovers to rx_bridge when session stays open");
+
+  // 4d. Mid-TX bridge exit (EVT BYE) must leave mode="idle", NOT falsely "rx_bridge"
+  port.exitOnTxData = true;
+  await assert.rejects(
+    () =>
+      radio.transmitSub({
+        freqHz: 433920000,
+        presetName: "AM650",
+        levels: new Uint8Array([1, 0]),
+        durs: new Uint32Array([400, 400]),
+      }),
+    /exited Bridge/i
+  );
+  assert.equal(radio.sessionActive, false);
+  assert.equal(radio.mode, "idle", "Must not restore rx_bridge after bridge session exited mid-TX");
+
+  await radio.disconnect();
+  console.log("=== ALL RELIABILITY & TX_DATA REGRESSION TESTS PASSED! ===");
+}
+
 const __isMainScript =
   process.argv[1] &&
   path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
@@ -889,5 +1018,6 @@ if (__isMainScript) {
   await runTests();
   await runBridgeTests();
   await runMultiFirmwareBridgeTests();
+  await runReliabilityRegressionTests();
 }
 

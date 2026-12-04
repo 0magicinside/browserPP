@@ -280,6 +280,15 @@ async function runFlipperBackendIntegrationTests() {
   assert.equal(customRes.customPreset, "CUSTOM");
   assert.equal(customRes.customPresetHex, "020D03470B081065111D00");
 
+  const customEnumRes = mgr.resolveRxOptions({
+    telemetryPreset: "FuriHalSubGhzPresetCustom",
+    selectedPreset: "AUTO",
+    extDevice: false,
+    getCustomPresetHex: () => "020D03470B081065111D00",
+  });
+  assert.equal(customEnumRes.customPreset, "CUSTOM");
+  assert.equal(customEnumRes.customPresetHex, "020D03470B081065111D00");
+
   // Bridge warning when user forces Legacy AM "" while FM preset is active
   const forcedLegacyWarn = mgr.getWarnings({
     autoRx: true,

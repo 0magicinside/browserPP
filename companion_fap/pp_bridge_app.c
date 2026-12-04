@@ -953,10 +953,43 @@ static void pp_close_upload(PpBridgeApp* app) {
 /* ---------------- Interactive Session Command Dispatch ---------------- */
 
 static void pp_dispatch_line(PpBridgeApp* app, PipeSide* pipe, char* line) {
-    /* Split whitespace tokens cleanly */
+    /* Skip leading whitespace */
+    char* p = line;
+    while(*p == ' ' || *p == '\t') p++;
+    if(!*p) return;
+
+    /* TX_DATA carries many pulse durations on one line (48+), so parse directly without the 8-token argv cap */
+    if(strncmp(p, "TX_DATA", 7) == 0 && (p[7] == ' ' || p[7] == '\t' || p[7] == '\0')) {
+        if(!app->tx_ready || !app->tx_pulses) {
+            pp_pipe_printf(pipe, "ERR TX_BEGIN not called\r\n");
+            return;
+        }
+        char* cur = p + 7;
+        while(*cur) {
+            while(*cur == ' ' || *cur == '\t') cur++;
+            if(!*cur) break;
+            char* end = NULL;
+            long v = strtol(cur, &end, 10);
+            if(end == cur) {
+                while(*cur && *cur != ' ' && *cur != '\t') cur++;
+                continue;
+            }
+            if(v != 0) {
+                if(app->tx_count >= PP_MAX_TX_PULSES) {
+                    pp_pipe_printf(pipe, "ERR TX buffer full (max %d)\r\n", PP_MAX_TX_PULSES);
+                    return;
+                }
+                app->tx_pulses[app->tx_count++] = (int32_t)v;
+            }
+            cur = end;
+        }
+        pp_pipe_printf(pipe, "OK TX_CHUNK %zu\r\n", app->tx_count);
+        return;
+    }
+
+    /* Split whitespace tokens cleanly for all fixed-arity commands */
     char* argv[8] = {0};
     int argc = 0;
-    char* p = line;
     while(*p && argc < 8) {
         while(*p == ' ' || *p == '\t') p++;
         if(!*p) break;
@@ -1094,25 +1127,6 @@ static void pp_dispatch_line(PpBridgeApp* app, PipeSide* pipe, char* line) {
         app->tx_custom_preset_len = custom_len;
         app->tx_ready = true;
         pp_pipe_printf(pipe, "OK TX_READY\r\n");
-        return;
-    }
-
-    if(strcmp(cmd, "TX_DATA") == 0) {
-        if(!app->tx_ready || !app->tx_pulses) {
-            pp_pipe_printf(pipe, "ERR TX_BEGIN not called\r\n");
-            return;
-        }
-        for(int i = 1; i < argc; i++) {
-            if(app->tx_count >= PP_MAX_TX_PULSES) {
-                pp_pipe_printf(pipe, "ERR TX buffer full (max %d)\r\n", PP_MAX_TX_PULSES);
-                return;
-            }
-            long v = strtol(argv[i], NULL, 10);
-            if(v != 0) {
-                app->tx_pulses[app->tx_count++] = (int32_t)v;
-            }
-        }
-        pp_pipe_printf(pipe, "OK TX_CHUNK %zu\r\n", app->tx_count);
         return;
     }
 

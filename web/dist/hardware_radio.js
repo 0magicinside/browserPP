@@ -598,7 +598,8 @@ export class HardwareRadioManager {
         upper === "FM476" ||
         upper === "MSK99" ||
         upper === "GFSK9" ||
-        activePreset.startsWith("FuriHalSubGhzPreset")
+        (activePreset.startsWith("FuriHalSubGhzPreset") &&
+          activePreset !== "FuriHalSubGhzPresetCustom")
       ) {
         return {
           extDevice: Boolean(extDevice),
