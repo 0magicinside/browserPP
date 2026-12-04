@@ -407,10 +407,12 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.release_tag }}"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/* --clobber
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber -R "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" release_assets/* \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "Flipper Zero FAPs ($TAG)" \
               --notes "Automated uFBT/fbt builds of \`pp_bridge.fap\` and \`proto_pirate.fap\` for Official FW, Flipper-ARF, Momentum FW, Unleashed FW, and The Doctor's Firmware (verified against each SDK's \`api_symbols.csv\`)."
           fi
